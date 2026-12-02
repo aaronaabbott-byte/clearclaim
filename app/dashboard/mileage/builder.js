@@ -97,6 +97,12 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
   const setTrip = (i, key, val) => setTrips(prev => prev.map((t, idx) => idx === i ? { ...t, [key]: val } : t));
   const addRow = () => setTrips(prev => [...prev, blankTrip()]);
   const removeRow = (i) => setTrips(prev => prev.length > 1 ? prev.filter((_, idx) => idx !== i) : [blankTrip()]);
+  // Most families drive the same route over and over — copy a trip so they only
+  // change the date. The copy drops the date so it's clear which field to edit.
+  const duplicateRow = (i) => setTrips(prev => {
+    const copy = { ...prev[i], date: "" };
+    return [...prev.slice(0, i + 1), copy, ...prev.slice(i + 1)];
+  });
 
   function svg() {
     return buildMileageSvg({ studentName, date, trips: cleanTrips });
@@ -288,6 +294,8 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
                 <input type="checkbox" checked={!!t.roundTrip} onChange={e => setTrip(i, "roundTrip", e.target.checked)} style={{ width: 16, height: 16 }} />
                 Round trip
               </label>
+              <button type="button" className="sans" onClick={() => duplicateRow(i)} title="Copy this trip — then just change the date"
+                style={{ borderColor: "var(--navy2)", color: "var(--navy2)", padding: "3px 10px", fontSize: 12 }}>Duplicate</button>
               <button type="button" onClick={() => removeRow(i)} title="Remove trip" style={{ color: "var(--red)", borderColor: "#e3b7b3", padding: "3px 10px", fontSize: 12 }}>Remove</button>
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
