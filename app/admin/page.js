@@ -170,6 +170,14 @@ export default async function Admin() {
   for (const c of claims || []) { const d = String(c.created_at || "").slice(0, 10); if (d in trendMap) trendMap[d]++; }
   const trend = days.map(d => ({ date: d, count: trendMap[d] }));
   const trendMax = Math.max(1, ...trend.map(t => t.count));
+
+  // Diagnose a silent service-role failure. The admin client bypasses RLS, so it
+  // should see every account. If listUsers errored, or there are no accounts at
+  // all, the whole panel reads zero even though data exists — almost always a
+  // wrong/rotated SUPABASE_SERVICE_ROLE_KEY (e.g. the anon key pasted in, or a key
+  // from a different project).
+  const dataProblem = !!listErr || (list?.users?.length || 0) === 0;
+
   const Pill = ({ label, n, color }) => (
     <span className="sans" style={{ fontSize: 12.5, fontWeight: 700, padding: "4px 11px", borderRadius: 999, background: color.bg, color: color.fg, border: `1px solid ${color.bd}` }}>{label}: {n.toLocaleString()}</span>
   );
@@ -184,6 +192,19 @@ export default async function Admin() {
 
   return (
     <Shell>
+      {dataProblem && (
+        <div className="card" style={{ border: "1px solid #e3b7b3", background: "#fbeeee" }}>
+          <h2 style={{ marginTop: 0 }}>⚠ Admin can’t read your data</h2>
+          <p className="sans" style={{ fontSize: 14, lineHeight: 1.55 }}>
+            The service-role key is set, but the admin client came back with no accounts — so every number here reads zero
+            even though the app has been used. This is almost always a wrong or rotated <b>SUPABASE_SERVICE_ROLE_KEY</b> in
+            Vercel: the <b>anon/publishable</b> key pasted in by mistake, a key from a different Supabase project, or a key
+            that was rotated. Fix it by copying the <b>service_role</b> secret from Supabase → Settings → API, updating
+            <b> SUPABASE_SERVICE_ROLE_KEY</b> in Vercel (Production), and redeploying.
+            {listErr?.message ? <><br /><br /><b>Supabase said:</b> {listErr.message}</> : null}
+          </p>
+        </div>
+      )}
       {/* Weekly pulse — the three feedback loops at a glance, each one click away. */}
       <div className="card">
         <h2 style={{ margin: 0 }}>This week's pulse</h2>

@@ -2,6 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getProfile, providerReady } from "@/lib/profile";
+import { isAdmin } from "@/lib/admin";
 import { Bar } from "@/app/dashboard/students";
 import InvoiceStatus from "./invoice-status";
 import DocShare from "./doc-share";
@@ -42,7 +43,7 @@ export default async function ProviderHome() {
 
   return (
     <>
-      <Bar email={user.email} parentView={!!profile.is_parent} />
+      <Bar email={user.email} parentView={!!profile.is_parent} admin={isAdmin(user.email)} />
       <main>
         <div className="card">
           <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
