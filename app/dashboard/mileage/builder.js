@@ -134,6 +134,17 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
 
   const fileBase = () => `Mileage-Log-${(studentName || "student").replace(/\W+/g, "-")}-${date || "draft"}`;
 
+  // Record that a mileage file was generated so admin can see real usage (a plain
+  // download never hits the server otherwise). Best-effort — never blocks anything.
+  function logEvent(kind) {
+    try {
+      fetch("/api/mileage-event", {
+        method: "POST", headers: { "content-type": "application/json" }, keepalive: true,
+        body: JSON.stringify({ kind, kidId: kidId || null, miles: totalMiles, reimbursement: Math.round(total * 100) / 100, trips: cleanTrips.length }),
+      }).catch(() => {});
+    } catch {}
+  }
+
   async function downloadPdf() {
     setErr(""); setMsg("");
     if (!cleanTrips.length) { setErr("Add at least one trip first."); return; }
@@ -141,6 +152,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
     try {
       const doc = buildMileagePdf({ studentName, date, trips: cleanTrips });
       doc.save(`${fileBase()}.pdf`);
+      logEvent("pdf");
       setMsg("Downloaded your mileage log as a PDF — upload this to ClassWallet. It's built in the format the uploader accepts (not the state's Excel/PDF export, which it rejects).");
     } catch { setErr("Couldn't build the PDF — try the JPEG option below."); }
     setBusy(false);
@@ -156,6 +168,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
       a.href = url;
       a.download = `${fileBase()}.jpg`;
       a.click();
+      logEvent("jpeg");
       setMsg("Downloaded your mileage log as a JPEG — upload this to ClassWallet the same way you'd attach a receipt photo. (Either the PDF or this JPEG uploads cleanly.)");
     } catch { setErr("Couldn't build the image — try again."); }
     setBusy(false);
@@ -184,6 +197,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
         miles: totalMiles, mileage_trips: cleanTrips,
       });
       if (error) { setErr("Couldn't save the claim: " + error.message); setBusy(false); return; }
+      logEvent("save");
       // Hand back the upload-ready PDF too.
       try { buildMileagePdf({ studentName, date, trips: cleanTrips }).save(`${fileBase()}.pdf`); } catch {}
       try { localStorage.removeItem(DRAFT_KEY); } catch {}

@@ -70,21 +70,39 @@ export default async function Admin() {
     admin.from("error_clusters").select("status, count, source").eq("status", "open").limit(50),
     admin.from("csat_responses").select("score, created_at").gte("created_at", new Date(Date.now() - 30 * 86400000).toISOString()).limit(2000),
   ]);
+  // Mileage usage events (every generated file; table may not exist yet — guarded).
+  const { data: mileageEvents } = await admin.from("mileage_events")
+    .select("user_id,miles,reimbursement,trips,kind,saved,created_at").limit(100000);
   const openRequests = (frs || []).filter(f => f.status === "open").length;
   const topRequest = (frs || [])[0] || null;
   const openIssues = (clusters || []).length;
   const csatN = (csat || []).length;
   const csatAvg = csatN ? ((csat || []).reduce((s, r) => s + (r.score || 0), 0) / csatN) : 0;
 
-  // Mileage adoption: claims created by the Mileage Log carry a `miles` value.
-  const mileageClaims = (claims || []).filter(c => Number(c.miles) > 0);
-  const milesAll = mileageClaims.reduce((s, c) => s + (Number(c.miles) || 0), 0);
-  const reimbAll = mileageClaims.reduce((s, c) => s + (Number(c.amount) || 0), 0);
+  // Mileage adoption from usage events (every generated file, download OR save).
+  // Dedupe repeat generations of the same log — PDF + JPEG + re-download of one
+  // log the same day — so miles/reimbursement aren't double counted; the raw event
+  // count is still the "files generated" tally.
+  const mEvents = mileageEvents || [];
   const monthAgo = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
-  const mileageMonth = mileageClaims.filter(c => (c.date || String(c.created_at || "").slice(0, 10)) >= monthAgo);
-  const milesMonth = mileageMonth.reduce((s, c) => s + (Number(c.miles) || 0), 0);
-  const reimbMonth = mileageMonth.reduce((s, c) => s + (Number(c.amount) || 0), 0);
-  const mileageFamilies = new Set(mileageClaims.map(c => c.user_id)).size;
+  const dedupe = (rows) => {
+    const seen = new Set(), out = [];
+    for (const e of rows) {
+      const k = `${e.user_id}|${String(e.created_at || "").slice(0, 10)}|${e.miles}|${e.trips}`;
+      if (!seen.has(k)) { seen.add(k); out.push(e); }
+    }
+    return out;
+  };
+  const uniqEvents = dedupe(mEvents);
+  const uniqMonth = uniqEvents.filter(e => String(e.created_at || "").slice(0, 10) >= monthAgo);
+  const sum = (rows, f) => rows.reduce((s, e) => s + (Number(f(e)) || 0), 0);
+  const milesAll = sum(uniqEvents, e => e.miles);
+  const reimbAll = sum(uniqEvents, e => e.reimbursement);
+  const milesMonth = sum(uniqMonth, e => e.miles);
+  const reimbMonth = sum(uniqMonth, e => e.reimbursement);
+  const mileageFamilies = new Set(mEvents.map(e => e.user_id)).size;
+  const mileageFiles = mEvents.length;
+  const mileageSaved = mEvents.filter(e => e.saved).length;
   const miFmt = (n) => Math.round(n).toLocaleString();
   const usdFmt = (n) => `$${(Number(n) || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
 
@@ -238,7 +256,7 @@ export default async function Admin() {
       <div className="card">
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <h2 style={{ margin: 0 }}>🚗 Mileage logged</h2>
-          <span className="muted sans" style={{ fontSize: 13 }}>travel claims built in ClearClaim</span>
+          <span className="muted sans" style={{ fontSize: 13 }}>every mileage file built in ClearClaim (download or save)</span>
         </div>
         <div style={{ marginTop: 12, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
           <div className="kid" style={{ display: "block" }}>
@@ -254,7 +272,7 @@ export default async function Admin() {
           <div className="kid" style={{ display: "block" }}>
             <div style={{ fontFamily: "var(--serif)", fontSize: 24, color: "var(--navy)" }}>{mileageFamilies}</div>
             <div className="muted sans" style={{ fontSize: 12.5 }}>families using it</div>
-            <div className="sans" style={{ fontSize: 12, color: "#45506a", marginTop: 4 }}>{mileageClaims.length} mileage claim{mileageClaims.length === 1 ? "" : "s"}</div>
+            <div className="sans" style={{ fontSize: 12, color: "#45506a", marginTop: 4 }}>{miFmt(mileageFiles)} file{mileageFiles === 1 ? "" : "s"} generated · {miFmt(mileageSaved)} saved as claims</div>
           </div>
         </div>
       </div>
