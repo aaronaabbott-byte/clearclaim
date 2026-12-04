@@ -3,20 +3,23 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { MILEAGE_RATE, mileageTotals, buildMileageSvg } from "@/lib/mileage";
-import { buildMileagePdf } from "@/lib/mileage-pdf";
+import { buildMileagePdf, buildSupportingPdfs } from "@/lib/mileage-pdf";
 import { categoryCap, efaBudgetYear, priorCapSpend } from "@/lib/rules";
 
 const money = (n) => `$${(Number(n) || 0).toFixed(2)}`;
 const DRAFT_KEY = "cc_mileage_draft_v1";
-// Trips to classes/tutors/therapy/activities draw the Transportation cap; field
-// trips draw the Extracurricular cap (same split the claim rules enforce).
 const CAT_TRANSPORT = "Transportation";
 const CAT_FIELDTRIP = "Extra-Curricular, Physical Education, and Field Trips";
-const blankTrip = () => ({ date: "", startName: "", startAddr: "", endName: "", endAddr: "", roundTrip: false, miles: "" });
+const uuid = () => (globalThis.crypto?.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
+const blankTrip = () => ({ id: uuid(), date: "", startName: "", startAddr: "", endName: "", endAddr: "", roundTrip: false, miles: "", attachments: {} });
+// The supporting-doc slots on every trip, in the order they appear in the PDF.
+const SLOTS = [
+  { key: "map", label: "Route map", auto: true },
+  { key: "attendance", label: "Attendance / enrollment", auto: false },
+  { key: "receipt", label: "Receipt", auto: false },
+];
 
-// Render an SVG string to a JPEG data URL at a given pixel scale. ClassWallet's
-// uploader runs OCR and rejects vector PDFs (the state's Excel export), so we
-// rasterize to JPEG — the one format families confirm uploads cleanly.
+// Render an SVG string to a JPEG data URL (for the JPEG export fallback).
 function svgToJpeg(svg, scale = 2) {
   return new Promise((resolve, reject) => {
     const m = svg.match(/width="(\d+)"\s+height="(\d+)"/);
@@ -41,52 +44,80 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
   const [kidId, setKidId] = useState(kids[0]?.id || "");
   const [studentName, setStudentName] = useState(
     kids[0] ? [kids[0].first_name, kids[0].last_name].filter(Boolean).join(" ") : "");
-  const [tripKind, setTripKind] = useState("transportation"); // or "fieldtrip"
+  const [tripKind, setTripKind] = useState("transportation");
   const [date, setDate] = useState("");
   const [trips, setTrips] = useState([blankTrip()]);
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const [importBusy, setImportBusy] = useState(false);
-  const [calc, setCalc] = useState({}); // { [tripIndex]: { busy, msg, ok } }
+  const [calc, setCalc] = useState({});     // { [tripIndex]: { busy, msg, ok } }
+  const [attBusy, setAttBusy] = useState({}); // { [tripId+slot]: bool }
   const loaded = useRef(false);
 
   const kid = kids.find(k => k.id === kidId) || null;
-  // Picking a student fills the name on the form (still editable, e.g. after an import).
   function pickKid(id) {
     setKidId(id);
     const k = kids.find(x => x.id === id);
     if (k) setStudentName([k.first_name, k.last_name].filter(Boolean).join(" "));
   }
 
-  // Restore a draft so a parent can build the log across several sittings.
+  // Load the draft: prefer the cloud copy (survives across devices), fall back to
+  // this device's localStorage.
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem(DRAFT_KEY);
-      if (raw) {
-        const d = JSON.parse(raw);
-        if (d.studentName) setStudentName(d.studentName);
-        if (d.date) setDate(d.date);
-        if (d.tripKind) setTripKind(d.tripKind);
-        if (d.kidId && kids.some(k => k.id === d.kidId)) setKidId(d.kidId);
-        if (Array.isArray(d.trips) && d.trips.length) setTrips(d.trips);
+    (async () => {
+      let hydrated = false;
+      if (userId) {
+        try {
+          const { data } = await supabase.from("mileage_logs").select("*").eq("user_id", userId).maybeSingle();
+          if (data) {
+            if (data.student_name) setStudentName(data.student_name);
+            if (data.date) setDate(data.date);
+            if (data.trip_kind) setTripKind(data.trip_kind);
+            if (data.kid_id && kids.some(k => k.id === data.kid_id)) setKidId(data.kid_id);
+            if (Array.isArray(data.trips) && data.trips.length) setTrips(data.trips.map(t => ({ ...blankTrip(), ...t, attachments: t.attachments || {} })));
+            hydrated = true;
+          }
+        } catch {}
       }
-    } catch {}
-    loaded.current = true;
+      if (!hydrated) {
+        try {
+          const raw = localStorage.getItem(DRAFT_KEY);
+          if (raw) {
+            const d = JSON.parse(raw);
+            if (d.studentName) setStudentName(d.studentName);
+            if (d.date) setDate(d.date);
+            if (d.tripKind) setTripKind(d.tripKind);
+            if (d.kidId && kids.some(k => k.id === d.kidId)) setKidId(d.kidId);
+            if (Array.isArray(d.trips) && d.trips.length) setTrips(d.trips.map(t => ({ ...blankTrip(), ...t, attachments: t.attachments || {} })));
+          }
+        } catch {}
+      }
+      loaded.current = true;
+    })();
   }, []);
+
+  // Persist (debounced) to localStorage + the cloud draft. Only trip text and
+  // file references are stored here; the files themselves live in storage.
   useEffect(() => {
     if (!loaded.current) return;
     try { localStorage.setItem(DRAFT_KEY, JSON.stringify({ studentName, date, trips, kidId, tripKind })); } catch {}
+    if (!userId) return;
+    const h = setTimeout(() => {
+      supabase.from("mileage_logs").upsert({
+        user_id: userId, kid_id: kidId || null, trip_kind: tripKind,
+        date: date || null, student_name: studentName || null, trips, updated_at: new Date().toISOString(),
+      }).then(() => {}, () => {});
+    }, 900);
+    return () => clearTimeout(h);
   }, [studentName, date, trips, kidId, tripKind]);
 
   const cleanTrips = useMemo(
     () => trips.map(t => ({ ...t, miles: Number(String(t.miles).replace(/[^0-9.]/g, "")) || 0 }))
-      .filter(t => t.date || t.startName || t.endName || t.miles),
+      .filter(t => t.date || t.startName || t.endName || t.miles || (t.attachments && Object.values(t.attachments).some(Boolean))),
     [trips]);
   const { totalMiles, total } = mileageTotals(cleanTrips);
 
-  // Live travel-cap tracking for the selected student. Which cap depends on the
-  // trip kind: regular travel → Transportation cap; field trips → Extracurricular.
   const category = tripKind === "fieldtrip" ? CAT_FIELDTRIP : CAT_TRANSPORT;
   const cap = kid ? categoryCap(category, kid.funding_tier) : null;
   const by = efaBudgetYear(date);
@@ -95,47 +126,94 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
   const overBy = cap ? projected - cap.amount : 0;
 
   const setTrip = (i, key, val) => setTrips(prev => prev.map((t, idx) => idx === i ? { ...t, [key]: val } : t));
+  const setAttach = (i, slot, val) => setTrips(prev => prev.map((t, idx) => idx === i ? { ...t, attachments: { ...(t.attachments || {}), [slot]: val } } : t));
   const addRow = () => setTrips(prev => [...prev, blankTrip()]);
   const removeRow = (i) => setTrips(prev => prev.length > 1 ? prev.filter((_, idx) => idx !== i) : [blankTrip()]);
-  // Most families drive the same route over and over — copy a trip so they only
-  // change the date. The copy drops the date so it's clear which field to edit.
+  // Copy a repeated trip (same route) but drop the date and the trip-specific
+  // files (receipt/attendance), keeping the route map since the location repeats.
   const duplicateRow = (i) => setTrips(prev => {
-    const copy = { ...prev[i], date: "" };
+    const src = prev[i];
+    const copy = { ...src, id: uuid(), date: "", attachments: { ...(src.attachments?.map ? { map: src.attachments.map } : {}) } };
     return [...prev.slice(0, i + 1), copy, ...prev.slice(i + 1)];
   });
 
-  function svg() {
-    return buildMileageSvg({ studentName, date, trips: cleanTrips });
-  }
+  function svg() { return buildMileageSvg({ studentName, date, trips: cleanTrips }); }
 
-  // Look up the driving distance between this trip's two addresses (Google) and
-  // fill in the Miles field — doubled when it's a round trip. Always editable.
   async function calcMiles(i) {
     const t = trips[i];
     const start = (t.startAddr || "").trim(), end = (t.endAddr || "").trim();
     if (!start || !end) { setCalc(c => ({ ...c, [i]: { busy: false, msg: "Add both addresses first.", ok: false } })); return; }
     setCalc(c => ({ ...c, [i]: { busy: true, msg: "Looking up the distance…", ok: false } }));
     try {
-      const res = await fetch("/api/trip-distance", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ start, end }),
-      });
+      const res = await fetch("/api/trip-distance", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ start, end }) });
       const d = await res.json();
       if (!res.ok) { setCalc(c => ({ ...c, [i]: { busy: false, msg: d.error || "Couldn't look that up — type the miles in.", ok: false } })); return; }
       const oneWay = Number(d.miles) || 0;
-      const total = t.roundTrip ? Math.round(oneWay * 2 * 10) / 10 : oneWay;
-      setTrip(i, "miles", String(total));
-      setCalc(c => ({ ...c, [i]: { busy: false, ok: true,
-        msg: t.roundTrip ? `${oneWay} mi each way → ${total} mi round trip. Double-check it looks right.` : `${total} mi driving. Double-check it looks right.` } }));
-    } catch {
-      setCalc(c => ({ ...c, [i]: { busy: false, msg: "Lookup failed — type the miles in.", ok: false } }));
-    }
+      const tot = t.roundTrip ? Math.round(oneWay * 2 * 10) / 10 : oneWay;
+      setTrip(i, "miles", String(tot));
+      setCalc(c => ({ ...c, [i]: { busy: false, ok: true, msg: t.roundTrip ? `${oneWay} mi each way → ${tot} mi round trip. Double-check it.` : `${tot} mi driving. Double-check it.` } }));
+    } catch { setCalc(c => ({ ...c, [i]: { busy: false, msg: "Lookup failed — type the miles in.", ok: false } })); }
   }
 
+  // --- attachments ----------------------------------------------------------
+  const bk = (t, slot) => `${t.id}:${slot}`;
+  async function uploadBlob(tripId, slot, blob, name, source) {
+    const base = (name && name.includes(".")) ? name.split(".").pop() : (blob.type.split("/")[1] || "dat");
+    const ext = base.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 5) || "dat";
+    const path = `${userId}/mileage/${tripId}/${slot}-${Date.now()}.${ext}`;
+    const { error } = await supabase.storage.from("documents").upload(path, blob, { upsert: true, contentType: blob.type || undefined });
+    if (error) throw error;
+    return { path, name: name || `${slot}.${ext}`, ...(source ? { source } : {}) };
+  }
+
+  async function autoMap(i) {
+    const t = trips[i];
+    if (!userId) { setErr("Please sign in again to attach files."); return; }
+    const start = (t.startAddr || "").trim(), end = (t.endAddr || "").trim();
+    if (!start || !end) { setErr("Add both addresses on this trip first."); return; }
+    setErr(""); setAttBusy(b => ({ ...b, [bk(t, "map")]: true }));
+    try {
+      const res = await fetch("/api/mileage-map", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ start, end }) });
+      const d = await res.json();
+      if (!res.ok || !d.dataUrl) { setErr(d.error || "Couldn't make the map — upload a screenshot instead."); setAttBusy(b => ({ ...b, [bk(t, "map")]: false })); return; }
+      const blob = await (await fetch(d.dataUrl)).blob();
+      const ref = await uploadBlob(t.id, "map", blob, "route-map.png", "auto");
+      setAttach(i, "map", ref);
+      if (!String(t.miles).trim() && d.miles) {
+        const tot = t.roundTrip ? Math.round(d.miles * 2 * 10) / 10 : d.miles;
+        setTrip(i, "miles", String(tot));
+      }
+      setMsg("Route map attached to this trip.");
+    } catch (e) { setErr("Couldn't attach the map — try uploading a screenshot. " + (e.message || "")); }
+    setAttBusy(b => ({ ...b, [bk(t, "map")]: false }));
+  }
+
+  async function uploadAttachment(i, slot, file) {
+    const t = trips[i];
+    if (!file) return;
+    if (!userId) { setErr("Please sign in again to attach files."); return; }
+    if (file.size > 25 * 1024 * 1024) { setErr("That file is too large (max 25MB)."); return; }
+    setErr(""); setAttBusy(b => ({ ...b, [bk(t, slot)]: true }));
+    try {
+      const ref = await uploadBlob(t.id, slot, file, file.name, "upload");
+      setAttach(i, slot, ref);
+    } catch (e) { setErr("Couldn't upload that file. " + (e.message || "")); }
+    setAttBusy(b => ({ ...b, [bk(t, slot)]: false }));
+  }
+
+  async function removeAttachment(i, slot) {
+    const ref = trips[i]?.attachments?.[slot];
+    if (ref?.path) { try { await supabase.storage.from("documents").remove([ref.path]); } catch {} }
+    setAttach(i, slot, null);
+  }
+
+  async function viewAttachment(path) {
+    try { const { data } = await supabase.storage.from("documents").createSignedUrl(path, 3600); if (data?.signedUrl) window.open(data.signedUrl, "_blank"); } catch {}
+  }
+
+  // --- export ---------------------------------------------------------------
   const fileBase = () => `Mileage-Log-${(studentName || "student").replace(/\W+/g, "-")}-${date || "draft"}`;
 
-  // Record that a mileage file was generated so admin can see real usage (a plain
-  // download never hits the server otherwise). Best-effort — never blocks anything.
   function logEvent(kind) {
     try {
       fetch("/api/mileage-event", {
@@ -145,15 +223,58 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
     } catch {}
   }
 
+  // References to every attached supporting file, labelled by trip (for the claim
+  // record and the supporting-docs PDF).
+  function attachmentRefs() {
+    const refs = [];
+    cleanTrips.forEach((t, idx) => {
+      const a = t.attachments || {};
+      for (const s of SLOTS) if (a[s.key]?.path) refs.push({ path: a[s.key].path, kind: `Trip ${idx + 1} — ${s.label}`, name: a[s.key].name || s.label });
+    });
+    return refs;
+  }
+  async function gatherSupporting() {
+    const items = [];
+    const trs = cleanTrips;
+    for (let idx = 0; idx < trs.length; idx++) {
+      const t = trs[idx]; const a = t.attachments || {};
+      const loc = [t.startName, t.endName].filter(Boolean).join(" → ");
+      for (const s of SLOTS) {
+        const ref = a[s.key];
+        if (!ref?.path) continue;
+        try {
+          const { data, error } = await supabase.storage.from("documents").download(ref.path);
+          if (!error && data) items.push({ kind: `Trip ${idx + 1} — ${s.label}`, name: s.key === "map" ? loc : ref.name, blob: data });
+        } catch {}
+      }
+    }
+    return items;
+  }
+  // Builds file 1 (the mileage sheet) and file 2+ (the supporting docs). Returns a
+  // short note about how many files came out.
+  async function buildFiles() {
+    const base = fileBase();
+    buildMileagePdf({ studentName, date, trips: cleanTrips }).save(`${base}.pdf`);
+    const items = await gatherSupporting();
+    let supCount = 0;
+    if (items.length) {
+      const docs = await buildSupportingPdfs(items, { studentName });
+      docs.forEach((d, k) => d.save(`${base}-support${docs.length > 1 ? `-${k + 1}of${docs.length}` : ""}.pdf`));
+      supCount = docs.length;
+    }
+    return supCount
+      ? ` Also built your supporting-docs file${supCount > 1 ? `s (${supCount})` : ""} with your maps, attendance, and receipts — upload ${supCount > 1 ? "all of those" : "that"} alongside the sheet.`
+      : "";
+  }
+
   async function downloadPdf() {
     setErr(""); setMsg("");
     if (!cleanTrips.length) { setErr("Add at least one trip first."); return; }
     setBusy(true);
     try {
-      const doc = buildMileagePdf({ studentName, date, trips: cleanTrips });
-      doc.save(`${fileBase()}.pdf`);
+      const sup = await buildFiles();
       logEvent("pdf");
-      setMsg("Downloaded your mileage log as a PDF — upload this to ClassWallet. It's built in the format the uploader accepts (not the state's Excel/PDF export, which it rejects).");
+      setMsg("Downloaded your mileage sheet (upload-ready for ClassWallet)." + sup);
     } catch { setErr("Couldn't build the PDF — try the JPEG option below."); }
     setBusy(false);
   }
@@ -164,19 +285,13 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
     setBusy(true);
     try {
       const { url } = await svgToJpeg(svg(), 2);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${fileBase()}.jpg`;
-      a.click();
+      const a = document.createElement("a"); a.href = url; a.download = `${fileBase()}.jpg`; a.click();
       logEvent("jpeg");
-      setMsg("Downloaded your mileage log as a JPEG — upload this to ClassWallet the same way you'd attach a receipt photo. (Either the PDF or this JPEG uploads cleanly.)");
+      setMsg("Downloaded the mileage sheet as a JPEG. (Supporting docs come as a separate PDF — use a Download above for those.)");
     } catch { setErr("Couldn't build the image — try again."); }
     setBusy(false);
   }
 
-  // Save the log as a travel claim so it counts against this student's 25% cap
-  // (Transportation, or Extracurricular for field trips) and shows up in Claims —
-  // then hand back the upload-ready PDF.
   async function saveAndDownload() {
     setErr(""); setMsg("");
     if (!userId) { setErr("Please sign in again to save."); return; }
@@ -189,21 +304,21 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
       const purpose = tripKind === "fieldtrip"
         ? "Travel to educational field trips."
         : "Travel to and from this student's approved classes, tutoring, therapy, or activities.";
+      const files = attachmentRefs();
       const { error } = await supabase.from("claims").insert({
         user_id: userId, kid_id: kidId, vendor: "Mileage", pathway: "reimbursement",
         amount: Math.round(total * 100) / 100, date: date || new Date().toISOString().slice(0, 10),
-        category, items, purpose,
-        reasoning: purpose, status: "ready",
-        miles: totalMiles, mileage_trips: cleanTrips,
+        category, items, purpose, reasoning: purpose, status: "ready",
+        miles: totalMiles, mileage_trips: cleanTrips, files: files.length ? files : null,
       });
       if (error) { setErr("Couldn't save the claim: " + error.message); setBusy(false); return; }
       logEvent("save");
-      // Hand back the upload-ready PDF too.
-      try { buildMileagePdf({ studentName, date, trips: cleanTrips }).save(`${fileBase()}.pdf`); } catch {}
+      const sup = await buildFiles();
+      try { await supabase.from("mileage_logs").delete().eq("user_id", userId); } catch {}
       try { localStorage.removeItem(DRAFT_KEY); } catch {}
-      setMsg("Saved to this student's claims (it now counts toward their travel cap) and downloaded the PDF to upload to ClassWallet.");
+      setMsg("Saved to this student's claims (counts toward their travel cap) and downloaded your files." + sup);
       router.refresh();
-      setTimeout(() => router.push("/dashboard"), 1600);
+      setTimeout(() => router.push("/dashboard"), 1800);
     } catch (e) { setErr(e.message || "Something went wrong."); }
     setBusy(false);
   }
@@ -216,26 +331,24 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
       let bin = ""; const bytes = new Uint8Array(buf);
       for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
       const b64 = btoa(bin);
-      const res = await fetch("/api/parse-mileage", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ fileBase64: b64 }),
-      });
+      const res = await fetch("/api/parse-mileage", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fileBase64: b64 }) });
       const d = await res.json();
       if (!res.ok) { setErr(d.error || "Couldn't read that sheet."); setImportBusy(false); return; }
       if (d.studentName) setStudentName(d.studentName);
       if (d.date) setDate(d.date);
       if (Array.isArray(d.trips) && d.trips.length) {
         setTrips(d.trips.map(t => ({ ...blankTrip(), ...t, miles: t.miles != null ? String(t.miles) : "" })));
-        setMsg(`Imported ${d.trips.length} trip${d.trips.length > 1 ? "s" : ""} from your sheet — review them, then download the upload-ready version below.`);
-      } else {
-        setErr("That sheet didn't have any trips I could read.");
-      }
+        setMsg(`Imported ${d.trips.length} trip${d.trips.length > 1 ? "s" : ""} — review them and add any maps or records below, then download.`);
+      } else { setErr("That sheet didn't have any trips I could read."); }
     } catch { setErr("Couldn't read that file — enter the trips by hand."); }
     setImportBusy(false);
   }
 
-  function clearAll() {
-    if (!window.confirm("Clear this mileage log and start over?")) return;
+  async function clearAll() {
+    if (!window.confirm("Clear this mileage log and start over? Attached files will be removed.")) return;
+    // best-effort remove uploaded files
+    for (const t of trips) for (const s of SLOTS) { const p = t.attachments?.[s.key]?.path; if (p) { try { await supabase.storage.from("documents").remove([p]); } catch {} } }
+    if (userId) { try { await supabase.from("mileage_logs").delete().eq("user_id", userId); } catch {} }
     setStudentName(kid ? [kid.first_name, kid.last_name].filter(Boolean).join(" ") : "");
     setDate(""); setTrips([blankTrip()]); setMsg(""); setErr("");
     try { localStorage.removeItem(DRAFT_KEY); } catch {}
@@ -243,23 +356,62 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
 
   const fl = { display: "block", fontSize: 11.5, fontWeight: 700, color: "var(--muted)", marginBottom: 3 };
   const inp = { width: "100%", boxSizing: "border-box" };
+  const slotBox = { border: "1px dashed var(--line)", borderRadius: 10, padding: "8px 10px", background: "#fff" };
+  const miniBtn = { fontSize: 12, padding: "5px 9px", borderRadius: 8, border: "1px solid var(--line)", background: "#fff", cursor: "pointer", display: "inline-block" };
+
+  // One supporting-doc slot (map / attendance / receipt) on a trip.
+  function renderSlot(i, t, s) {
+    const a = t.attachments || {};
+    const ref = a[s.key];
+    const loading = attBusy[bk(t, s.key)];
+    return (
+      <div key={s.key} style={slotBox}>
+        <div style={{ ...fl, marginBottom: 6 }}>{s.label}</div>
+        {ref ? (
+          <div className="sans" style={{ fontSize: 12.5 }}>
+            <div style={{ color: "var(--teal)", fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              ✓ {s.key === "map" && ref.source === "auto" ? "Route map (auto)" : (ref.name || "Attached")}
+            </div>
+            <div style={{ display: "flex", gap: 10, marginTop: 4 }}>
+              <button type="button" onClick={() => viewAttachment(ref.path)} style={{ ...miniBtn, border: "none", color: "var(--navy2)", padding: 0 }}>View</button>
+              <button type="button" onClick={() => removeAttachment(i, s.key)} style={{ ...miniBtn, border: "none", color: "var(--red)", padding: 0 }}>Remove</button>
+            </div>
+          </div>
+        ) : (
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {s.auto && (
+              <button type="button" disabled={loading || !t.startAddr || !t.endAddr} onClick={() => autoMap(i)}
+                style={{ ...miniBtn, borderColor: "var(--navy2)", color: "var(--navy2)" }}>
+                {loading ? "Working…" : "📍 Generate"}
+              </button>
+            )}
+            <label style={miniBtn}>
+              {loading && !s.auto ? "Uploading…" : "Upload"}
+              <input type="file" accept="image/*,.heic,.heif,application/pdf" style={{ display: "none" }}
+                disabled={loading} onChange={e => { uploadAttachment(i, s.key, e.target.files?.[0]); e.target.value = ""; }} />
+            </label>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="card">
       <h2>Mileage log</h2>
       <p className="finenote" style={{ marginTop: -6, marginBottom: 12, background: "#f4f7fb", border: "1px solid var(--line)", borderRadius: 8, padding: "9px 11px" }}>
-        Track your EFA travel here and export an upload-ready file for ClassWallet. Enter each trip's start and end address and
-        tap <b>Calculate miles</b> to look up the driving distance — or type it yourself. The state's Excel sheet (and PDF versions
-        of it) fail the uploader; this builds the same form as a <b>PDF or JPEG that ClassWallet accepts</b>, getting around the error.
-        Reimbursed at <b>{money(MILEAGE_RATE)}/mile</b>. Your log saves on this device as you go.
+        Track your EFA travel here, attach each trip's proof as you go (a route map, plus attendance/enrollment or a receipt when
+        the destination isn't a ClassWallet vendor), and export two upload-ready files: the <b>mileage sheet</b> and a <b>supporting-docs
+        PDF</b>. Tap <b>Calculate miles</b> or <b>Generate</b> map to pull the driving route automatically. Reimbursed at <b>{money(MILEAGE_RATE)}/mile</b>.
+        Your log and files save as you go, so you can build it all month and finish later.
       </p>
 
       {/* Import the state's filled-out sheet */}
       <div style={{ border: "1px dashed var(--navy2)", borderRadius: 12, padding: "11px 14px", marginBottom: 14, background: "#f7faf8" }}>
         <div className="sans" style={{ fontWeight: 700, fontSize: 13, color: "var(--navy)" }}>Already filled out the state's sheet?</div>
         <p className="finenote" style={{ marginTop: 3, marginBottom: 8 }}>
-          Upload the state's <b>Travel Reimbursement Request Form</b> (.xlsx) and we'll pull your trips in, then give you the
-          upload-ready image version. Nothing is stored — the file is read once and discarded.
+          Upload the state's <b>Travel Reimbursement Request Form</b> (.xlsx) and we'll pull your trips in. Works on Mac or Windows —
+          upload the Excel file itself, not a PDF of it.
         </p>
         <label className="sans" style={{ fontSize: 13, padding: "8px 12px", borderRadius: 10, border: "1px solid var(--navy2)", color: "var(--navy2)", background: "#fff", cursor: "pointer", display: "inline-block" }}>
           {importBusy ? "Reading…" : "⬆ Import the state's sheet"}
@@ -277,7 +429,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
           ) : <input value={studentName} onChange={e => setStudentName(e.target.value)} placeholder="Student's full name" />}
           {kids.length > 0
             ? <p className="finenote" style={{ marginTop: 4 }}>Saving this log files it as a travel claim for this student, so it counts toward their 25% travel cap.</p>
-            : <p className="finenote" style={{ marginTop: 4 }}>Add a student in Settings to track mileage against their travel cap. You can still build and download the form here.</p>}
+            : <p className="finenote" style={{ marginTop: 4 }}>Add a student in Settings to track mileage against their travel cap. You can still build and download here.</p>}
         </div>
         <div><label>Date of request</label><input type="date" value={date} onChange={e => setDate(e.target.value)} /></div>
       </div>
@@ -296,11 +448,9 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
         </div>
       </div>
 
-      {/* One card per trip — fields wrap to the screen width so nothing is cut
-          off (families are often on a phone). */}
       <div style={{ marginTop: 14, display: "grid", gap: 12 }}>
         {trips.map((t, i) => (
-          <div key={i} style={{ border: "1px solid var(--line)", borderRadius: 12, padding: "12px 14px", background: "#fcfcfb" }}>
+          <div key={t.id} style={{ border: "1px solid var(--line)", borderRadius: 12, padding: "12px 14px", background: "#fcfcfb" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
               <span className="sans" style={{ fontWeight: 700, fontSize: 13, color: "var(--navy)" }}>Trip {i + 1}</span>
               <span className="spacer" style={{ flex: 1 }} />
@@ -325,9 +475,16 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
                 disabled={!t.startAddr || !t.endAddr || calc[i]?.busy} onClick={() => calcMiles(i)}>
                 {calc[i]?.busy ? "Calculating…" : "📍 Calculate miles from addresses"}
               </button>
-              {calc[i]?.msg && (
-                <span className="finenote" style={{ color: calc[i]?.ok ? "var(--teal)" : "var(--muted)" }}>{calc[i].msg}</span>
-              )}
+              {calc[i]?.msg && <span className="finenote" style={{ color: calc[i]?.ok ? "var(--teal)" : "var(--muted)" }}>{calc[i].msg}</span>}
+            </div>
+            {/* Per-trip supporting docs */}
+            <div style={{ marginTop: 10 }}>
+              <div className="sans" style={{ fontSize: 11.5, fontWeight: 700, color: "var(--muted)", marginBottom: 6 }}>
+                Proof for this trip <span style={{ fontWeight: 400 }}>— attach now so you don't forget. Maps prove distance; attendance/enrollment and receipts prove the trip (needed when the destination isn't a ClassWallet vendor).</span>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 8 }}>
+                {SLOTS.map(s => renderSlot(i, t, s))}
+              </div>
             </div>
           </div>
         ))}
@@ -343,33 +500,25 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
         </div>
       </div>
 
-      {/* Live travel-cap tracking for the selected student. */}
       {cap && (
-        <div style={{ marginTop: 14, border: "1px solid var(--line)", borderRadius: 12, padding: "12px 14px",
-          background: overBy > 0 ? "#fbeeee" : "#f4f8f6" }}>
+        <div style={{ marginTop: 14, border: "1px solid var(--line)", borderRadius: 12, padding: "12px 14px", background: overBy > 0 ? "#fbeeee" : "#f4f8f6" }}>
           <div className="sans" style={{ display: "flex", alignItems: "baseline", gap: 8, fontSize: 13, flexWrap: "wrap" }}>
             <b style={{ color: "var(--navy)" }}>{cap.label} cap</b>
             <span className="muted">{kid?.first_name} · {by.label}</span>
             <span className="spacer" style={{ flex: 1 }} />
-            <span style={{ fontWeight: 700, color: overBy > 0 ? "var(--red)" : "var(--teal)" }}>
-              {money(projected)} / {money(cap.amount)}
-            </span>
+            <span style={{ fontWeight: 700, color: overBy > 0 ? "var(--red)" : "var(--teal)" }}>{money(projected)} / {money(cap.amount)}</span>
           </div>
           <div style={{ height: 10, background: "#e7ecf1", borderRadius: 6, overflow: "hidden", margin: "8px 0 6px" }}>
             <div style={{ width: `${Math.min(100, (prior / cap.amount) * 100)}%`, height: "100%", background: "var(--navy2)", float: "left" }} />
-            <div style={{ width: `${Math.min(Math.max(0, 100 - (prior / cap.amount) * 100), (total / cap.amount) * 100)}%`, height: "100%",
-              background: overBy > 0 ? "var(--red)" : "var(--gold)", float: "left" }} />
+            <div style={{ width: `${Math.min(Math.max(0, 100 - (prior / cap.amount) * 100), (total / cap.amount) * 100)}%`, height: "100%", background: overBy > 0 ? "var(--red)" : "var(--gold)", float: "left" }} />
           </div>
           <div className="muted sans" style={{ fontSize: 12.5 }}>
             {money(prior)} already used this year · this log {money(total)}
-            {overBy > 0
-              ? ` · over the cap by ${money(overBy)} — the Department may deny the overage, so trim trips or split across the year.`
-              : ` · ${money(cap.amount - projected)} left.`}
+            {overBy > 0 ? ` · over the cap by ${money(overBy)} — the Department may deny the overage, so trim trips or split across the year.` : ` · ${money(cap.amount - projected)} left.`}
           </div>
         </div>
       )}
 
-      {/* Reminders — the state's four rules, verbatim in spirit. */}
       <div style={{ marginTop: 14, border: "1px solid var(--line)", borderRadius: 12, padding: "12px 14px", background: "#fbfaf7" }}>
         <div className="sans" style={{ fontWeight: 700, fontSize: 13, color: "var(--navy)", marginBottom: 6 }}>Before you submit — the state's reminders</div>
         <ul className="sans" style={{ fontSize: 12.5, color: "#3c4048", lineHeight: 1.55, margin: 0, paddingLeft: 18 }}>
@@ -387,25 +536,22 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
         {kidId ? (
           <>
             <button className="primary" disabled={busy} onClick={saveAndDownload}>
-              {busy ? "Working…" : "Save to ClearClaim & download PDF"}
+              {busy ? "Working…" : "Save to ClearClaim & download files"}
             </button>
-            <button type="button" disabled={busy} onClick={downloadPdf}>Download PDF only</button>
+            <button type="button" disabled={busy} onClick={downloadPdf}>Download files only</button>
           </>
         ) : (
           <button className="primary" disabled={busy} onClick={downloadPdf}>
-            {busy ? "Building…" : "Download upload-ready PDF"}
+            {busy ? "Building…" : "Download upload-ready files"}
           </button>
         )}
-        <button type="button" disabled={busy} onClick={downloadJpeg}>Download JPEG</button>
+        <button type="button" disabled={busy} onClick={downloadJpeg}>Sheet as JPEG</button>
         <button type="button" onClick={clearAll} style={{ marginLeft: "auto", color: "var(--muted)" }}>Clear</button>
       </div>
       <p className="finenote" style={{ marginTop: 10 }}>
-        {kidId
-          ? "Saving files this as a travel claim for the student (so it counts toward their 25% cap) and downloads the PDF to upload to ClassWallet. Prefer not to save? Use “Download PDF only.” "
-          : ""}
-        Both the PDF and the JPEG upload cleanly to ClassWallet — attach either the same way you'd attach a receipt.
-        ClassWallet rejects the state's own Excel/PDF export with the “imageType” error; the file this tool builds is in a
-        format the uploader accepts, which is what gets around it.
+        You'll get the <b>mileage sheet</b> plus a separate <b>supporting-docs PDF</b> (your maps, attendance, and receipts, labeled by trip).
+        Upload both to ClassWallet — the sheet as your travel form and the supporting file as the documentation. Both are built in a
+        format the uploader accepts, which gets around the “imageType” error families hit with the state's own Excel/PDF.
       </p>
     </div>
   );
