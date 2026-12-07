@@ -325,6 +325,12 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
 
   async function importSheet(file) {
     if (!file) return;
+    const name = (file.name || "").toLowerCase();
+    const isPdf = file.type === "application/pdf" || name.endsWith(".pdf");
+    if (isPdf && file.size > 4.5 * 1024 * 1024) {
+      setErr("That PDF is too large to read here. Save the mileage log as an Excel file (.xlsx) and upload that instead.");
+      return;
+    }
     setErr(""); setMsg(""); setImportBusy(true);
     try {
       const buf = await file.arrayBuffer();
@@ -410,12 +416,12 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
       <div style={{ border: "1px dashed var(--navy2)", borderRadius: 12, padding: "11px 14px", marginBottom: 14, background: "#f7faf8" }}>
         <div className="sans" style={{ fontWeight: 700, fontSize: 13, color: "var(--navy)" }}>Already filled out the state's sheet?</div>
         <p className="finenote" style={{ marginTop: 3, marginBottom: 8 }}>
-          Upload the state's <b>Travel Reimbursement Request Form</b> (.xlsx) and we'll pull your trips in. Works on Mac or Windows —
-          upload the Excel file itself, not a PDF of it.
+          Upload the state's <b>Travel Reimbursement Request Form</b> as Excel (.xlsx) or as a PDF saved from Google Sheets or Excel.
+          We'll pull your trips in. If a PDF won't read, save the sheet as .xlsx and try that.
         </p>
         <label className="sans" style={{ fontSize: 13, padding: "8px 12px", borderRadius: 10, border: "1px solid var(--navy2)", color: "var(--navy2)", background: "#fff", cursor: "pointer", display: "inline-block" }}>
-          {importBusy ? "Reading…" : "⬆ Import the state's sheet"}
-          <input type="file" accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" style={{ display: "none" }}
+          {importBusy ? "Reading…" : "⬆ Import a sheet or PDF"}
+          <input type="file" accept=".xlsx,.xls,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel" style={{ display: "none" }}
             disabled={importBusy} onChange={e => { importSheet(e.target.files?.[0]); e.target.value = ""; }} />
         </label>
       </div>
