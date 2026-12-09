@@ -17,7 +17,8 @@ const DX_STYLE = {
 };
 const isTechCategory = (category) => (categoryCap(category) || {}).key === "technology";
 const uuid = () => (crypto?.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
-import { buildPacketPdfs } from "@/lib/packet";
+import { buildPacket, deliverPacketFiles } from "@/lib/packet";
+import { fetchStoredFiles } from "@/lib/stored-files";
 
 const DOT = { ok: "var(--teal)", warn: "var(--gold)", fail: "var(--red)" };
 const money = (n) => `$${(Number(n) || 0).toFixed(2)}`;
@@ -219,15 +220,13 @@ export default function ClaimBuilder({
   const toggleVault = (id) => setVaultPicks(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
 
   // Download the picked vault docs so they can be flattened into the packet.
+  // Returns { images, missing }; failed downloads are retried, then reported.
   async function vaultImages() {
-    const out = [];
-    for (const id of vaultPicks) {
-      const d = documents.find(x => x.id === id);
-      if (!d?.path) continue;
-      const { data, error } = await supabase.storage.from("documents").download(d.path);
-      if (!error && data) out.push({ kind: d.label || d.kind || "Document", blob: data, name: d.filename || d.label || "document" });
-    }
-    return out;
+    const entries = vaultPicks
+      .map(id => documents.find(x => x.id === id))
+      .filter(d => d?.path)
+      .map(d => ({ path: d.path, kind: d.label || d.kind || "Document", name: d.filename || d.label || "document" }));
+    return fetchStoredFiles(supabase, entries);
   }
 
   // --- Split reimbursement math ---------------------------------------------
@@ -279,18 +278,48 @@ export default function ClaimBuilder({
   // Already-stored files kept on an edited claim, downloaded so they can be
   // re-flattened into the updated packet.
   async function keptImages() {
-    const out = [];
-    for (const f of keptFiles) {
-      if (!f?.path) continue;
-      const { data, error } = await supabase.storage.from("documents").download(f.path);
-      if (!error && data) out.push({ kind: f.kind || "Document", blob: data, name: f.name || "file" });
-    }
-    return out;
+    const entries = keptFiles.filter(f => f?.path).map(f => ({ path: f.path, kind: f.kind || "Document", name: f.name || "file" }));
+    return fetchStoredFiles(supabase, entries);
   }
   const removeKept = (i) => setKeptFiles(prev => prev.filter((_, idx) => idx !== i));
 
+  // Every file for the packet, in order: kept (stored) files, new files, vault
+  // docs. `missing` lists stored files that still failed after retries.
   async function gatherImages() {
-    return [...(editing ? await keptImages() : []), ...images(), ...await vaultImages()];
+    const kept = editing ? await keptImages() : { images: [], missing: [] };
+    const vault = await vaultImages();
+    return {
+      images: [...kept.images, ...images(), ...vault.images],
+      missing: [...kept.missing, ...vault.missing],
+    };
+  }
+
+  const fileLabel = (f) => `${f.name || "file"}${f.kind ? ` (${f.kind})` : ""}`;
+  function missingMessage(missing, prefix = "") {
+    return `${prefix}We couldn't load ${missing.length === 1 ? "this file" : `these ${missing.length} files`} after several tries: `
+      + missing.map(fileLabel).join(", ")
+      + ". No packet was downloaded, so you don't submit an incomplete one. Check your connection and try again."
+      + " If it keeps failing, remove that file from this claim and add it again.";
+  }
+  function unreadableMessage(unreadable) {
+    return `Heads up: ${unreadable.length === 1 ? "this file" : `these ${unreadable.length} files`} couldn't be read and ${unreadable.length === 1 ? "isn't" : "aren't"} in the packet: `
+      + unreadable.map(fileLabel).join(", ")
+      + `. Upload ${unreadable.length === 1 ? "it" : "them"} to ${platform} separately, or re-save as JPG/PNG and add again.`;
+  }
+
+  // Build every packet file for the given claim variants and deliver them as
+  // one download (a single PDF, or one .zip when split). Returns counts and any
+  // files that couldn't be read.
+  async function buildAndDeliver(variants, allImages) {
+    const files = [], unreadable = [];
+    for (const v of variants) {
+      const { docs, unreadable: bad } = await buildPacket(v.claim, v.kid, allImages);
+      docs.forEach((doc, i) => files.push({ doc, name: packetNameFor(v.kid?.first_name, i, docs.length) }));
+      if (!unreadable.length) unreadable.push(...bad); // same images for every variant
+    }
+    const zipName = `ClearClaim-${(vendor || "packet").replace(/\W+/g, "-")}-${date || "draft"}-packet.zip`.replace(/-+/g, "-");
+    deliverPacketFiles(files, zipName);
+    return { count: files.length, unreadable };
   }
 
   // The claim(s) to produce. One per student when splitting, else just this one.
@@ -322,16 +351,20 @@ export default function ClaimBuilder({
   async function downloadPacket() {
     setErr(""); setMsg("");
     if (splitOn && splitKids.length > 1 && !splitBalances) { setErr("Fix the split so the amounts add up to the receipt total."); return; }
-    const allImages = await gatherImages();
-    let files = 0;
-    for (const v of claimVariants()) {
-      const docs = await buildPacketPdfs(v.claim, v.kid, allImages);
-      docs.forEach((d, i) => d.save(packetNameFor(v.kid?.first_name, i, docs.length)));
-      files += docs.length;
+    setBusy(true);
+    try {
+      const { images: allImages, missing } = await gatherImages();
+      if (missing.length) { setErr(missingMessage(missing)); return; }
+      const { count: files, unreadable } = await buildAndDeliver(claimVariants(), allImages);
+      setMsg((splitOn && splitKids.length > 1
+        ? `Built ${splitKids.length} packets — one per student, each showing the split, in one .zip download.`
+        : (files > 1 ? `Your packet was split into ${files} files so each stays under ${platform}'s page limit. They're in one .zip download. Open it and upload all ${files} to the same submission.` : "")));
+      if (unreadable.length) setErr(unreadableMessage(unreadable));
+    } catch (e) {
+      setErr(e.message || "Something went wrong building the packet.");
+    } finally {
+      setBusy(false);
     }
-    setMsg(splitOn && splitKids.length > 1
-      ? `Built ${splitKids.length} packets — one per student, each showing the split.`
-      : (files > 1 ? `Your packet was split into ${files} files so each stays under ${platform}'s page limit. Upload all ${files} to the same submission.` : ""));
   }
 
   // Editing an existing saved claim: update the row in place, keep the files the
@@ -363,12 +396,21 @@ export default function ClaimBuilder({
       await supabase.from("claims").update({ files }).eq("id", existing.id);
 
       // Rebuild the packet from kept + new files.
-      const allImages = await gatherImages();
+      const { images: allImages, missing } = await gatherImages();
+      if (missing.length) {
+        setErr(missingMessage(missing, "Your changes are saved. "));
+        router.refresh(); setBusy(false); return;
+      }
       const v = withChecks({ ...claim, kid_id: kidId, amount: +amount, base_price, reasoning: finalReasoning, purpose, split_group: null, split_note: null });
-      const docs = await buildPacketPdfs(v, kid, allImages);
-      docs.forEach((d, i) => d.save(packetNameFor(kid?.first_name, i, docs.length)));
+      const { count, unreadable } = await buildAndDeliver([{ claim: v, kid }], allImages);
+      if (unreadable.length) {
+        setErr(unreadableMessage(unreadable));
+        router.refresh(); setBusy(false); return; // stay so the parent sees which files
+      }
 
-      setMsg("Saved your changes and downloaded the updated packet." + (storeFail ? " (Some files couldn't be stored — check Storage policies.)" : ""));
+      setMsg("Saved your changes and downloaded the updated packet."
+        + (count > 1 ? ` It's ${count} files in one .zip. Upload all ${count} to the same submission.` : "")
+        + (storeFail ? " (Some files couldn't be stored — check Storage policies.)" : ""));
       router.refresh();
       setTimeout(() => router.push("/dashboard"), 1400);
     } catch (e) {
@@ -399,9 +441,10 @@ export default function ClaimBuilder({
       if (!category) { setErr("Pick a category."); setBusy(false); return; }
       if (splitOn && splitKids.length > 1 && !splitBalances) { setErr("The split amounts must add up to the receipt total."); setBusy(false); return; }
 
-      const allImages = await gatherImages();
+      const { images: allImages, missing } = await gatherImages();
+      if (missing.length) { setErr(missingMessage(missing, "Nothing was saved yet. ")); setBusy(false); return; }
       const variants = claimVariants();
-      let totalFiles = 0, storeFail = false;
+      let storeFail = false;
 
       for (const v of variants) {
         const { data: row, error } = await supabase.from("claims").insert({
@@ -422,20 +465,23 @@ export default function ClaimBuilder({
         }
         if (uploaded.length) await supabase.from("claims").update({ files: uploaded }).eq("id", row.id);
         if (uploaded.length < allImages.length && allImages.length > 0) storeFail = true;
-
-        const docs = await buildPacketPdfs(v.claim, v.kid, allImages);
-        docs.forEach((d, i) => d.save(packetNameFor(v.kid?.first_name, i, docs.length)));
-        totalFiles += docs.length;
       }
+
+      // One download for all packets (a single PDF, or one .zip when split).
+      const { count: totalFiles, unreadable } = await buildAndDeliver(variants, allImages);
 
       const storeNote = storeFail ? " (some files couldn't be stored — check Storage policies — but the packets downloaded fine)" : "";
       const head = variants.length > 1
         ? `Saved ${variants.length} claims (one per student) and downloaded their packets.`
         : "Saved and packet downloaded.";
       const splitNote = variants.length === 1 && totalFiles > 1
-        ? ` Your packet is ${totalFiles} files, each under ${platform}'s page limit — upload all ${totalFiles} to the same submission.`
+        ? ` Your packet is ${totalFiles} files in one .zip, each under ${platform}'s page limit — upload all ${totalFiles} to the same submission.`
         : "";
       setMsg(head + splitNote + storeNote);
+      if (unreadable.length) {
+        setErr(unreadableMessage(unreadable));
+        router.refresh(); setBusy(false); return; // stay so the parent sees which files
+      }
       router.refresh();
       setTimeout(() => router.push("/dashboard"), 1400);
     } catch (e) {
