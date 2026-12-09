@@ -19,6 +19,9 @@ const isTechCategory = (category) => (categoryCap(category) || {}).key === "tech
 const uuid = () => (crypto?.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
 import { buildPacket, deliverPacketFiles } from "@/lib/packet";
 import { fetchStoredFiles } from "@/lib/stored-files";
+import { fileToPages } from "@/lib/rasterize";
+import { cleanOrders, orderFromScan } from "@/lib/line-items";
+import LineItems from "./line-items";
 
 const DOT = { ok: "var(--teal)", warn: "var(--gold)", fail: "var(--red)" };
 const money = (n) => `$${(Number(n) || 0).toFixed(2)}`;
@@ -90,6 +93,9 @@ export default function ClaimBuilder({
   const [receipts, setReceipts] = useState([]);   // File[] (newly added this session)
   const [scanBusy, setScanBusy] = useState(false);
   const [scanMsg, setScanMsg] = useState("");
+  const [lineOrders, setLineOrders] = useState(Array.isArray(existing?.line_items) ? existing.line_items : []);
+  const [readBusy, setReadBusy] = useState(false);
+  const [readMsg, setReadMsg] = useState("");
   const [payments, setPayments] = useState([]);    // File[] (newly added this session)
   const [supporting, setSupporting] = useState([]); // File[] — proof of enrollment, curriculum, letters, etc.
   const [keptFiles, setKeptFiles] = useState(Array.isArray(existing?.files) ? existing.files : []); // already-stored {path,kind,name}
@@ -117,7 +123,8 @@ export default function ClaimBuilder({
 
   const techCat = isTechCategory(category) && features.techCap;
   const base_price = techCat && Number(basePrice) > 0 ? Number(basePrice) : null;
-  const claim = { vendor, pathway, amount, base_price, date, category, items, purpose, reasoning,
+  const line_items = cleanOrders(lineOrders);
+  const claim = { vendor, pathway, amount, base_price, date, category, items, purpose, reasoning, line_items,
     receipt_count: receipts.length, payment_count: payments.length };
 
   // Running budget for the annual caps (tech $1,000; two separate 25% caps).
@@ -213,6 +220,58 @@ export default function ClaimBuilder({
       setScanMsg(got.length ? `Filled in ${got.join(", ")} — double-check everything before you submit.` : "Couldn't make out the details — enter them by hand.");
     } catch { setScanMsg("Couldn't scan that — enter the details by hand."); }
     setScanBusy(false);
+  }
+
+  // Read every receipt in the claim (new uploads + receipts already saved on it)
+  // into editable line items. Each receipt is one request; PDFs and multi-page
+  // files send up to 4 page images.
+  async function readAllReceipts() {
+    setReadMsg("");
+    const fresh = receipts.map(f => ({ blob: f, name: f.name }));
+    let stored = [];
+    if (editing) {
+      const entries = keptFiles.filter(f => f?.path && f.kind === "Receipt").map(f => ({ path: f.path, kind: f.kind, name: f.name || "receipt" }));
+      if (entries.length) {
+        const got = await fetchStoredFiles(supabase, entries);
+        if (got.missing.length) { setReadMsg(`Couldn't load ${got.missing.map(m => m.name).join(", ")} — try again.`); return; }
+        stored = got.images.map(im => ({ blob: im.blob, name: im.name }));
+      }
+    }
+    const all = [...stored, ...fresh];
+    if (!all.length) { setReadMsg("Add your receipts or invoices in the Receipt slot above first."); return; }
+    setReadBusy(true);
+    const orders = [], failed = [];
+    try {
+      for (let i = 0; i < all.length; i++) {
+        setReadMsg(`Reading receipt ${i + 1} of ${all.length}…`);
+        try {
+          const pages = (await fileToPages(all[i].blob)).slice(0, 4);
+          const b64 = [];
+          for (const pg of pages) b64.push(await fileToScaledBase64(await (await fetch(pg.dataUrl)).blob(), 1800, 0.85));
+          const res = await fetch("/api/scan-items", {
+            method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ pages: b64 }),
+          });
+          if (res.status === 402) { setReadMsg("Reading receipts is a Family-plan feature. You can still type the items in below."); return; }
+          const d = await res.json();
+          if (!res.ok) { failed.push(all[i].name); continue; }
+          orders.push(orderFromScan(d, `Order ${orders.length + 1}`));
+          if (d.truncated) failed.push(`${all[i].name} (some items may be missing)`);
+        } catch { failed.push(all[i].name); }
+      }
+      if (orders.length) setLineOrders(orders);
+      const n = orders.reduce((s, o) => s + o.items.filter(it => it.name).length, 0);
+      setReadMsg((orders.length ? `Read ${n} item${n === 1 ? "" : "s"} from ${orders.length} receipt${orders.length === 1 ? "" : "s"}. Check every row and price before you submit.` : "")
+        + (failed.length ? ` Couldn't read: ${failed.join(", ")}. Add those items by hand.` : ""));
+    } finally {
+      setReadBusy(false);
+    }
+  }
+
+  // Line items are saved in their own update so a database without the
+  // line_items column (migration not yet run) still saves the claim itself.
+  async function saveLineItems(claimId) {
+    const { error } = await supabase.from("claims").update({ line_items: line_items.length ? line_items : null }).eq("id", claimId);
+    return !error;
   }
 
   // Vault: reusable documents for this student (or family-wide, kid_id null).
@@ -394,6 +453,7 @@ export default function ClaimBuilder({
         if (!e) files.push({ path, kind: im.kind, name: im.name }); else storeFail = true;
       }
       await supabase.from("claims").update({ files }).eq("id", existing.id);
+      const itemsSaved = await saveLineItems(existing.id);
 
       // Rebuild the packet from kept + new files.
       const { images: allImages, missing } = await gatherImages();
@@ -410,7 +470,8 @@ export default function ClaimBuilder({
 
       setMsg("Saved your changes and downloaded the updated packet."
         + (count > 1 ? ` It's ${count} files in one .zip. Upload all ${count} to the same submission.` : "")
-        + (storeFail ? " (Some files couldn't be stored — check Storage policies.)" : ""));
+        + (storeFail ? " (Some files couldn't be stored — check Storage policies.)" : "")
+        + (!itemsSaved && line_items.length ? " (Line items are in this packet but couldn't be saved on the claim yet.)" : ""));
       router.refresh();
       setTimeout(() => router.push("/dashboard"), 1400);
     } catch (e) {
@@ -444,7 +505,7 @@ export default function ClaimBuilder({
       const { images: allImages, missing } = await gatherImages();
       if (missing.length) { setErr(missingMessage(missing, "Nothing was saved yet. ")); setBusy(false); return; }
       const variants = claimVariants();
-      let storeFail = false;
+      let storeFail = false, itemsFail = false;
 
       for (const v of variants) {
         const { data: row, error } = await supabase.from("claims").insert({
@@ -464,6 +525,7 @@ export default function ClaimBuilder({
           if (!upErr) uploaded.push({ path, kind: im.kind, name: im.name });
         }
         if (uploaded.length) await supabase.from("claims").update({ files: uploaded }).eq("id", row.id);
+        if (line_items.length && !(await saveLineItems(row.id))) itemsFail = true;
         if (uploaded.length < allImages.length && allImages.length > 0) storeFail = true;
       }
 
@@ -477,7 +539,8 @@ export default function ClaimBuilder({
       const splitNote = variants.length === 1 && totalFiles > 1
         ? ` Your packet is ${totalFiles} files in one .zip, each under ${platform}'s page limit — upload all ${totalFiles} to the same submission.`
         : "";
-      setMsg(head + splitNote + storeNote);
+      const itemsNote = itemsFail ? " Line items are in the packet but couldn't be saved on the claim yet." : "";
+      setMsg(head + splitNote + storeNote + itemsNote);
       if (unreadable.length) {
         setErr(unreadableMessage(unreadable));
         router.refresh(); setBusy(false); return; // stay so the parent sees which files
@@ -633,6 +696,11 @@ export default function ClaimBuilder({
         <FileField files={supporting} onAdd={list => addFiles(setSupporting, list)} onRemove={i => removeAt(setSupporting, i)}
           hint="Anything else the reviewer needs — proof of enrollment or lesson participation, the curriculum/course, an enrollment letter, a pre-approval, or a mileage log. Screenshot or download it and add it here; it's flattened into the same packet." />
       </div>
+
+      {fields.receipt && (
+        <LineItems orders={lineOrders} setOrders={setLineOrders} onReadAll={readAllReceipts}
+          readBusy={readBusy} readMsg={readMsg} amount={amount} splitOn={splitOn && splitKids.length > 1} />
+      )}
 
       {/* Attach from your vault: reusable docs (annual pre-approval, diagnosis, etc.) */}
       {editing && keptFiles.length > 0 && (
