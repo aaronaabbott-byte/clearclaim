@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
-import { MILEAGE_RATE, mileageTotals, buildMileageSvg } from "@/lib/mileage";
+import { MILEAGE_RATE, mileageTotals, buildMileageSvg, splitRoundTrips } from "@/lib/mileage";
 import { buildMileagePdf, buildSupportingPdfs } from "@/lib/mileage-pdf";
 import { categoryCap, efaBudgetYear, priorCapSpend } from "@/lib/rules";
 
@@ -75,7 +75,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
             if (data.date) setDate(data.date);
             if (data.trip_kind) setTripKind(data.trip_kind);
             if (data.kid_id && kids.some(k => k.id === data.kid_id)) setKidId(data.kid_id);
-            if (Array.isArray(data.trips) && data.trips.length) setTrips(data.trips.map(t => ({ ...blankTrip(), ...t, attachments: t.attachments || {} })));
+            if (Array.isArray(data.trips) && data.trips.length) setTrips(splitRoundTrips(data.trips.map(t => ({ ...blankTrip(), ...t, attachments: t.attachments || {} })), uuid));
             hydrated = true;
           }
         } catch {}
@@ -89,7 +89,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
             if (d.date) setDate(d.date);
             if (d.tripKind) setTripKind(d.tripKind);
             if (d.kidId && kids.some(k => k.id === d.kidId)) setKidId(d.kidId);
-            if (Array.isArray(d.trips) && d.trips.length) setTrips(d.trips.map(t => ({ ...blankTrip(), ...t, attachments: t.attachments || {} })));
+            if (Array.isArray(d.trips) && d.trips.length) setTrips(splitRoundTrips(d.trips.map(t => ({ ...blankTrip(), ...t, attachments: t.attachments || {} })), uuid));
           }
         } catch {}
       }
@@ -136,6 +136,18 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
     const copy = { ...src, id: uuid(), date: "", attachments: { ...(src.attachments?.map ? { map: src.attachments.map } : {}) } };
     return [...prev.slice(0, i + 1), copy, ...prev.slice(i + 1)];
   });
+  // Round trip = add the return leg as its own row right below, with start and
+  // end swapped and the same one-way miles. ClassWallet's AI reads each
+  // direction as its own line instead of guessing at a "Round trip" flag.
+  const addReturnTrip = (i) => setTrips(prev => {
+    const t = prev[i];
+    const back = {
+      ...t, id: uuid(), roundTrip: false,
+      startName: t.endName, startAddr: t.endAddr, endName: t.startName, endAddr: t.startAddr,
+      attachments: {},
+    };
+    return [...prev.slice(0, i + 1), back, ...prev.slice(i + 1)];
+  });
 
   function svg() { return buildMileageSvg({ studentName, date, trips: cleanTrips }); }
 
@@ -149,9 +161,8 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
       const d = await res.json();
       if (!res.ok) { setCalc(c => ({ ...c, [i]: { busy: false, msg: d.error || "Couldn't look that up — type the miles in.", ok: false } })); return; }
       const oneWay = Number(d.miles) || 0;
-      const tot = t.roundTrip ? Math.round(oneWay * 2 * 10) / 10 : oneWay;
-      setTrip(i, "miles", String(tot));
-      setCalc(c => ({ ...c, [i]: { busy: false, ok: true, msg: t.roundTrip ? `${oneWay} mi each way → ${tot} mi round trip. Double-check it.` : `${tot} mi driving. Double-check it.` } }));
+      setTrip(i, "miles", String(oneWay));
+      setCalc(c => ({ ...c, [i]: { busy: false, ok: true, msg: `${oneWay} mi one way. Double-check it.` } }));
     } catch { setCalc(c => ({ ...c, [i]: { busy: false, msg: "Lookup failed — type the miles in.", ok: false } })); }
   }
 
@@ -180,8 +191,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
       const ref = await uploadBlob(t.id, "map", blob, "route-map.png", "auto");
       setAttach(i, "map", ref);
       if (!String(t.miles).trim() && d.miles) {
-        const tot = t.roundTrip ? Math.round(d.miles * 2 * 10) / 10 : d.miles;
-        setTrip(i, "miles", String(tot));
+        setTrip(i, "miles", String(d.miles));
       }
       setMsg("Route map attached to this trip.");
     } catch (e) { setErr("Couldn't attach the map — try uploading a screenshot. " + (e.message || "")); }
@@ -343,8 +353,10 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
       if (d.studentName) setStudentName(d.studentName);
       if (d.date) setDate(d.date);
       if (Array.isArray(d.trips) && d.trips.length) {
-        setTrips(d.trips.map(t => ({ ...blankTrip(), ...t, miles: t.miles != null ? String(t.miles) : "" })));
-        setMsg(`Imported ${d.trips.length} trip${d.trips.length > 1 ? "s" : ""} — review them and add any maps or records below, then download.`);
+        const rows = splitRoundTrips(d.trips.map(t => ({ ...blankTrip(), ...t, miles: t.miles != null ? String(t.miles) : "" })), uuid);
+        setTrips(rows);
+        const split = rows.length - d.trips.length;
+        setMsg(`Imported ${d.trips.length} trip${d.trips.length > 1 ? "s" : ""}${split ? ` (round trips split into a separate row for each direction, ${rows.length} rows total)` : ""} — review them and add any maps or records below, then download.`);
       } else { setErr("That sheet didn't have any trips I could read."); }
     } catch { setErr("Couldn't read that file — enter the trips by hand."); }
     setImportBusy(false);
@@ -460,17 +472,15 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
             <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
               <span className="sans" style={{ fontWeight: 700, fontSize: 13, color: "var(--navy)" }}>Trip {i + 1}</span>
               <span className="spacer" style={{ flex: 1 }} />
-              <label className="sans" style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13, cursor: "pointer" }}>
-                <input type="checkbox" checked={!!t.roundTrip} onChange={e => setTrip(i, "roundTrip", e.target.checked)} style={{ width: 16, height: 16 }} />
-                Round trip
-              </label>
+              <button type="button" className="sans" onClick={() => addReturnTrip(i)} title="Round trip: adds the drive back as its own row, with start and end swapped"
+                style={{ borderColor: "var(--teal)", color: "var(--teal)", padding: "3px 10px", fontSize: 12 }}>⇄ Round trip</button>
               <button type="button" className="sans" onClick={() => duplicateRow(i)} title="Copy this trip — then just change the date"
                 style={{ borderColor: "var(--navy2)", color: "var(--navy2)", padding: "3px 10px", fontSize: 12 }}>Duplicate</button>
               <button type="button" onClick={() => removeRow(i)} title="Remove trip" style={{ color: "var(--red)", borderColor: "#e3b7b3", padding: "3px 10px", fontSize: 12 }}>Remove</button>
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
               <div><label style={fl}>Date of trip</label><input type="date" value={t.date} onChange={e => setTrip(i, "date", e.target.value)} style={inp} /></div>
-              <div><label style={fl}>Miles (GPS)</label><input value={t.miles} onChange={e => setTrip(i, "miles", e.target.value)} inputMode="decimal" placeholder="0" style={inp} /></div>
+              <div><label style={fl}>Miles (GPS, one way)</label><input value={t.miles} onChange={e => setTrip(i, "miles", e.target.value)} inputMode="decimal" placeholder="0" style={inp} /></div>
               <div><label style={fl}>Start — name</label><input value={t.startName} onChange={e => setTrip(i, "startName", e.target.value)} placeholder="Home" style={inp} /></div>
               <div><label style={fl}>Start — address</label><input value={t.startAddr} onChange={e => setTrip(i, "startAddr", e.target.value)} placeholder="123 Main St" style={inp} /></div>
               <div><label style={fl}>End — name</label><input value={t.endName} onChange={e => setTrip(i, "endName", e.target.value)} placeholder="Co-op" style={inp} /></div>
