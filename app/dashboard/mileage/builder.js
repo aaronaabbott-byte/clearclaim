@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { MILEAGE_RATE, mileageTotals, buildMileageSvg, splitRoundTrips, wholeMiles } from "@/lib/mileage";
-import { buildMileagePdf, buildMileageCoverPdf, buildSupportingPdfs } from "@/lib/mileage-pdf";
+import { buildMileagePdf, buildMileageCoverPdf, buildMileageCoverJpeg, buildSupportingPdfs } from "@/lib/mileage-pdf";
 import { categoryCap, efaBudgetYear, priorCapSpend } from "@/lib/rules";
 
 const money = (n) => `$${(Number(n) || 0).toFixed(2)}`;
@@ -290,6 +290,20 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
     setBusy(false);
   }
 
+  // Fallback: the same summary page as a plain JPEG, if ClassWallet won't take the PDF.
+  function downloadSummaryJpeg() {
+    setErr(""); setMsg("");
+    if (!cleanTrips.length) { setErr("Add at least one trip first."); return; }
+    try {
+      const a = document.createElement("a");
+      a.href = buildMileageCoverJpeg({ studentName, date, trips: cleanTrips });
+      a.download = `${fileBase()}-1-summary.jpg`;
+      document.body.appendChild(a); a.click(); a.remove();
+      logEvent("jpeg");
+      setMsg("Downloaded the summary page as a JPEG. Upload it as the receipt in place of the summary PDF.");
+    } catch { setErr("Couldn't build the image — try again."); }
+  }
+
   async function downloadJpeg() {
     setErr(""); setMsg("");
     if (!cleanTrips.length) { setErr("Add at least one trip first."); return; }
@@ -562,6 +576,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
             {busy ? "Building…" : "Download upload-ready files"}
           </button>
         )}
+        <button type="button" disabled={busy} onClick={downloadSummaryJpeg} title="Use this if ClassWallet won't take the summary PDF">Summary as JPEG</button>
         <button type="button" disabled={busy} onClick={downloadJpeg}>Sheet as JPEG</button>
         <button type="button" onClick={clearAll} style={{ marginLeft: "auto", color: "var(--muted)" }}>Clear</button>
       </div>
