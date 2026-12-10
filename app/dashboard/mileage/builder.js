@@ -264,7 +264,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
   // sheet) and file 3+ (the supporting docs). Returns a short note about them.
   async function buildFiles() {
     const base = fileBase();
-    buildMileageCoverPdf({ studentName, date, trips: cleanTrips }).save(`${base}-1-UPLOAD-FIRST-summary.pdf`);
+    (await buildMileageCoverPdf({ studentName, date, trips: cleanTrips })).save(`${base}-1-UPLOAD-FIRST-summary.pdf`);
     buildMileagePdf({ studentName, date, trips: cleanTrips }).save(`${base}-2-mileage-sheet.pdf`);
     const items = await gatherSupporting();
     let supCount = 0;
@@ -291,12 +291,12 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
   }
 
   // Fallback: the same summary page as a plain JPEG, if ClassWallet won't take the PDF.
-  function downloadSummaryJpeg() {
+  async function downloadSummaryJpeg() {
     setErr(""); setMsg("");
     if (!cleanTrips.length) { setErr("Add at least one trip first."); return; }
     try {
       const a = document.createElement("a");
-      a.href = buildMileageCoverJpeg({ studentName, date, trips: cleanTrips });
+      a.href = (await buildMileageCoverJpeg({ studentName, date, trips: cleanTrips })).url;
       a.download = `${fileBase()}-1-summary.jpg`;
       document.body.appendChild(a); a.click(); a.remove();
       logEvent("jpeg");
