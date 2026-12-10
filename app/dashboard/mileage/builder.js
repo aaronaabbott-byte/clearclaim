@@ -2,8 +2,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
-import { MILEAGE_RATE, mileageTotals, buildMileageSvg, splitRoundTrips } from "@/lib/mileage";
-import { buildMileagePdf, buildSupportingPdfs } from "@/lib/mileage-pdf";
+import { MILEAGE_RATE, mileageTotals, buildMileageSvg, splitRoundTrips, wholeMiles } from "@/lib/mileage";
+import { buildMileagePdf, buildMileageCoverPdf, buildSupportingPdfs } from "@/lib/mileage-pdf";
 import { categoryCap, efaBudgetYear, priorCapSpend } from "@/lib/rules";
 
 const money = (n) => `$${(Number(n) || 0).toFixed(2)}`;
@@ -113,7 +113,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
   }, [studentName, date, trips, kidId, tripKind]);
 
   const cleanTrips = useMemo(
-    () => trips.map(t => ({ ...t, miles: Number(String(t.miles).replace(/[^0-9.]/g, "")) || 0 }))
+    () => trips.map(t => ({ ...t, miles: wholeMiles(t.miles) }))
       .filter(t => t.date || t.startName || t.endName || t.miles || (t.attachments && Object.values(t.attachments).some(Boolean))),
     [trips]);
   const { totalMiles, total } = mileageTotals(cleanTrips);
@@ -160,7 +160,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
       const res = await fetch("/api/trip-distance", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ start, end }) });
       const d = await res.json();
       if (!res.ok) { setCalc(c => ({ ...c, [i]: { busy: false, msg: d.error || "Couldn't look that up — type the miles in.", ok: false } })); return; }
-      const oneWay = Number(d.miles) || 0;
+      const oneWay = wholeMiles(d.miles);
       setTrip(i, "miles", String(oneWay));
       setCalc(c => ({ ...c, [i]: { busy: false, ok: true, msg: `${oneWay} mi one way. Double-check it.` } }));
     } catch { setCalc(c => ({ ...c, [i]: { busy: false, msg: "Lookup failed — type the miles in.", ok: false } })); }
@@ -191,7 +191,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
       const ref = await uploadBlob(t.id, "map", blob, "route-map.png", "auto");
       setAttach(i, "map", ref);
       if (!String(t.miles).trim() && d.miles) {
-        setTrip(i, "miles", String(d.miles));
+        setTrip(i, "miles", String(wholeMiles(d.miles)));
       }
       setMsg("Route map attached to this trip.");
     } catch (e) { setErr("Couldn't attach the map — try uploading a screenshot. " + (e.message || "")); }
@@ -260,21 +260,22 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
     }
     return items;
   }
-  // Builds file 1 (the mileage sheet) and file 2+ (the supporting docs). Returns a
-  // short note about how many files came out.
+  // Builds file 1 (the one-page summary ClassWallet scans), file 2 (the mileage
+  // sheet) and file 3+ (the supporting docs). Returns a short note about them.
   async function buildFiles() {
     const base = fileBase();
-    buildMileagePdf({ studentName, date, trips: cleanTrips }).save(`${base}.pdf`);
+    buildMileageCoverPdf({ studentName, date, trips: cleanTrips }).save(`${base}-1-UPLOAD-FIRST-summary.pdf`);
+    buildMileagePdf({ studentName, date, trips: cleanTrips }).save(`${base}-2-mileage-sheet.pdf`);
     const items = await gatherSupporting();
     let supCount = 0;
     if (items.length) {
       const docs = await buildSupportingPdfs(items, { studentName });
-      docs.forEach((d, k) => d.save(`${base}-support${docs.length > 1 ? `-${k + 1}of${docs.length}` : ""}.pdf`));
+      docs.forEach((d, k) => d.save(`${base}-3-support${docs.length > 1 ? `-${k + 1}of${docs.length}` : ""}.pdf`));
       supCount = docs.length;
     }
-    return supCount
-      ? ` Also built your supporting-docs file${supCount > 1 ? `s (${supCount})` : ""} with your maps, attendance, and receipts — upload ${supCount > 1 ? "all of those" : "that"} alongside the sheet.`
-      : "";
+    return " In ClassWallet, upload the summary page (file 1) as the receipt, then add the mileage sheet"
+      + (supCount ? ` and the supporting-docs file${supCount > 1 ? `s (${supCount})` : ""}` : "")
+      + " as extra documents.";
   }
 
   async function downloadPdf() {
@@ -284,7 +285,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
     try {
       const sup = await buildFiles();
       logEvent("pdf");
-      setMsg("Downloaded your mileage sheet (upload-ready for ClassWallet)." + sup);
+      setMsg("Downloaded your files." + sup);
     } catch { setErr("Couldn't build the PDF — try the JPEG option below."); }
     setBusy(false);
   }
@@ -480,7 +481,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
               <div><label style={fl}>Date of trip</label><input type="date" value={t.date} onChange={e => setTrip(i, "date", e.target.value)} style={inp} /></div>
-              <div><label style={fl}>Miles (GPS, one way)</label><input value={t.miles} onChange={e => setTrip(i, "miles", e.target.value)} inputMode="decimal" placeholder="0" style={inp} /></div>
+              <div><label style={fl}>Miles (one way, whole miles)</label><input value={t.miles} onChange={e => setTrip(i, "miles", e.target.value.replace(/\.\d*$/, "").replace(/[^0-9]/g, ""))} inputMode="numeric" placeholder="0" style={inp} /></div>
               <div><label style={fl}>Start — name</label><input value={t.startName} onChange={e => setTrip(i, "startName", e.target.value)} placeholder="Home" style={inp} /></div>
               <div><label style={fl}>Start — address</label><input value={t.startAddr} onChange={e => setTrip(i, "startAddr", e.target.value)} placeholder="123 Main St" style={inp} /></div>
               <div><label style={fl}>End — name</label><input value={t.endName} onChange={e => setTrip(i, "endName", e.target.value)} placeholder="Co-op" style={inp} /></div>
@@ -565,9 +566,9 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
         <button type="button" onClick={clearAll} style={{ marginLeft: "auto", color: "var(--muted)" }}>Clear</button>
       </div>
       <p className="finenote" style={{ marginTop: 10 }}>
-        You'll get the <b>mileage sheet</b> plus a separate <b>supporting-docs PDF</b> (your maps, attendance, and receipts, labeled by trip).
-        Upload both to ClassWallet — the sheet as your travel form and the supporting file as the documentation. Both are built in a
-        format the uploader accepts, which gets around the “imageType” error families hit with the state's own Excel/PDF.
+        You'll get a one-page <b>summary</b> (student, miles, rate, total), the <b>mileage sheet</b>, and a <b>supporting-docs PDF</b> (maps,
+        attendance, and receipts, labeled by trip). In ClassWallet, upload the <b>summary as the receipt</b> so its AI reads the right total,
+        then add the mileage sheet and supporting docs as extra documents. All are built in a format the uploader accepts.
       </p>
     </div>
   );
