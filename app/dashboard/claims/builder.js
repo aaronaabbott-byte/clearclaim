@@ -124,8 +124,9 @@ export default function ClaimBuilder({
   const techCat = isTechCategory(category) && features.techCap;
   const base_price = techCat && Number(basePrice) > 0 ? Number(basePrice) : null;
   const line_items = cleanOrders(lineOrders);
-  const claim = { vendor, pathway, amount, base_price, date, category, items, purpose, reasoning, line_items,
+  const claimBase = { vendor, pathway, amount, base_price, date, category, items, purpose, reasoning, line_items,
     receipt_count: receipts.length, payment_count: payments.length };
+  const claim = claimBase;
 
   // Running budget for the annual caps (tech $1,000; two separate 25% caps).
   // Only states with caps (Arkansas) show this.
@@ -223,9 +224,12 @@ export default function ClaimBuilder({
   }
 
   // Read every receipt in the claim (new uploads + receipts already saved on it)
-  // into editable line items. Each receipt is one request; PDFs and multi-page
-  // files send up to 4 page images.
-  async function readAllReceipts() {
+  // into editable line items. All receipt images go to the reader TOGETHER (in
+  // batches of up to 10 pages, never splitting one file across batches), so an
+  // invoice uploaded as several screenshots comes back as ONE complete order.
+  // Returns the orders it read (also put in state), or null if nothing was read.
+  // `auto` = called from packet build: stay quiet unless something goes wrong.
+  async function readAllReceipts({ auto = false } = {}) {
     setReadMsg("");
     const fresh = receipts.map(f => ({ blob: f, name: f.name }));
     let stored = [];
@@ -233,44 +237,73 @@ export default function ClaimBuilder({
       const entries = keptFiles.filter(f => f?.path && f.kind === "Receipt").map(f => ({ path: f.path, kind: f.kind, name: f.name || "receipt" }));
       if (entries.length) {
         const got = await fetchStoredFiles(supabase, entries);
-        if (got.missing.length) { setReadMsg(`Couldn't load ${got.missing.map(m => m.name).join(", ")} — try again.`); return; }
+        if (got.missing.length) { setReadMsg(`Couldn't load ${got.missing.map(m => m.name).join(", ")} — try again.`); return null; }
         stored = got.images.map(im => ({ blob: im.blob, name: im.name }));
       }
     }
     const all = [...stored, ...fresh];
-    if (!all.length) { setReadMsg("Add your receipts or invoices in the Receipt slot above first."); return; }
+    if (!all.length) { if (!auto) setReadMsg("Add your receipts or invoices in the Receipt slot above first."); return null; }
     setReadBusy(true);
+    const MAX = 10;
     const orders = [], failed = [];
     try {
-      for (let i = 0; i < all.length; i++) {
-        setReadMsg(`Reading receipt ${i + 1} of ${all.length}…`);
+      // Turn every file into page images, then group whole files into batches.
+      setReadMsg("Preparing receipts…");
+      const files = [];
+      for (const f of all) {
         try {
-          const pages = (await fileToPages(all[i].blob)).slice(0, 4);
+          const pages = (await fileToPages(f.blob)).slice(0, MAX);
           const b64 = [];
           for (const pg of pages) b64.push(await fileToScaledBase64(await (await fetch(pg.dataUrl)).blob(), 1800, 0.85));
-          const res = await fetch("/api/scan-items", {
-            method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ pages: b64 }),
-          });
-          if (res.status === 402) { setReadMsg("Reading receipts is a Family-plan feature. You can still type the items in below."); return; }
-          const d = await res.json();
-          if (!res.ok) { failed.push(all[i].name); continue; }
-          orders.push(orderFromScan(d, `Order ${orders.length + 1}`));
-          if (d.truncated) failed.push(`${all[i].name} (some items may be missing)`);
-        } catch { failed.push(all[i].name); }
+          if (b64.length) files.push({ name: f.name, pages: b64 });
+        } catch { failed.push(f.name); }
       }
-      if (orders.length) setLineOrders(orders);
-      const n = orders.reduce((s, o) => s + o.items.filter(it => it.name).length, 0);
-      setReadMsg((orders.length ? `Read ${n} item${n === 1 ? "" : "s"} from ${orders.length} receipt${orders.length === 1 ? "" : "s"}. Check every row and price before you submit.` : "")
+      const batches = [];
+      for (const f of files) {
+        const last = batches[batches.length - 1];
+        if (last && last.pages.length + f.pages.length <= MAX) { last.pages.push(...f.pages); last.names.push(f.name); }
+        else batches.push({ pages: [...f.pages], names: [f.name] });
+      }
+      for (let i = 0; i < batches.length; i++) {
+        setReadMsg(batches.length > 1 ? `Reading receipts (batch ${i + 1} of ${batches.length})…` : "Reading receipts…");
+        try {
+          const res = await fetch("/api/scan-items", {
+            method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ pages: batches[i].pages }),
+          });
+          if (res.status === 402) { setReadMsg(auto ? "" : "Reading receipts is a Family-plan feature. You can still type the items in below."); return null; }
+          const d = await res.json();
+          if (!res.ok) { failed.push(...batches[i].names); continue; }
+          for (const o of (Array.isArray(d.orders) ? d.orders : [d])) orders.push(orderFromScan(o, `Order ${orders.length + 1}`));
+          if (d.truncated) failed.push(`${batches[i].names.join(", ")} (some items may be missing)`);
+        } catch { failed.push(...batches[i].names); }
+      }
+      const good = orders.filter(o => o.items.some(it => it.name));
+      if (good.length) setLineOrders(good);
+      const n = good.reduce((s, o) => s + o.items.filter(it => it.name).length, 0);
+      setReadMsg((good.length ? `Read ${n} item${n === 1 ? "" : "s"} from ${good.length} order${good.length === 1 ? "" : "s"}${auto ? " and put them on page 1 of the packet" : ""}. Check every row and price before you submit.` : "")
         + (failed.length ? ` Couldn't read: ${failed.join(", ")}. Add those items by hand.` : ""));
+      return good.length ? good : null;
     } finally {
       setReadBusy(false);
     }
   }
 
+  // The page-1 itemized summary is what lets ClassWallet read every item, so
+  // don't depend on the parent remembering to tap "Read items". If no items were
+  // entered and the plan allows it, read the receipts now, before the packet.
+  async function ensureLineItems() {
+    if (line_items.length) return line_items;
+    if (!premium || !(receipts.length || keptFiles.some(f => f?.kind === "Receipt"))) return line_items;
+    setMsg("Reading your receipts to itemize page 1…");
+    const got = await readAllReceipts({ auto: true });
+    setMsg("");
+    return got ? cleanOrders(got) : line_items;
+  }
+
   // Line items are saved in their own update so a database without the
   // line_items column (migration not yet run) still saves the claim itself.
-  async function saveLineItems(claimId) {
-    const { error } = await supabase.from("claims").update({ line_items: line_items.length ? line_items : null }).eq("id", claimId);
+  async function saveLineItems(claimId, li = line_items) {
+    const { error } = await supabase.from("claims").update({ line_items: li.length ? li : null }).eq("id", claimId);
     return !error;
   }
 
@@ -385,8 +418,9 @@ export default function ClaimBuilder({
   // Build the claim(s), each carrying its own state-correct pre-submission
   // checks (_checks) so the packet cover shows the right state's checklist.
   function withChecks(c) { return { ...c, _checks: runCheck(c) }; }
-  function claimVariants() {
+  function claimVariants(li = line_items) {
     const finalReasoning = reasoning || suggested;
+    const claim = { ...claimBase, line_items: li };
     if (splitOn && splitKids.length > 1) {
       const note = buildSplitNote(Number(amount) || 0, splitShares.map(s => ({ name: s.name, amount: s.amount })), splitMode);
       const grp = uuid();
@@ -414,7 +448,8 @@ export default function ClaimBuilder({
     try {
       const { images: allImages, missing } = await gatherImages();
       if (missing.length) { setErr(missingMessage(missing)); return; }
-      const { count: files, unreadable } = await buildAndDeliver(claimVariants(), allImages);
+      const li = await ensureLineItems();
+      const { count: files, unreadable } = await buildAndDeliver(claimVariants(li), allImages);
       setMsg((splitOn && splitKids.length > 1
         ? `Built ${splitKids.length} packets — one per student, each showing the split, in one .zip download.`
         : (files > 1 ? `Your packet was split into ${files} files so each stays under ${platform}'s page limit. They're in one .zip download. Open it and upload all ${files} to the same submission.` : "")));
@@ -453,7 +488,8 @@ export default function ClaimBuilder({
         if (!e) files.push({ path, kind: im.kind, name: im.name }); else storeFail = true;
       }
       await supabase.from("claims").update({ files }).eq("id", existing.id);
-      const itemsSaved = await saveLineItems(existing.id);
+      const li = await ensureLineItems();
+      const itemsSaved = await saveLineItems(existing.id, li);
 
       // Rebuild the packet from kept + new files.
       const { images: allImages, missing } = await gatherImages();
@@ -461,7 +497,7 @@ export default function ClaimBuilder({
         setErr(missingMessage(missing, "Your changes are saved. "));
         router.refresh(); setBusy(false); return;
       }
-      const v = withChecks({ ...claim, kid_id: kidId, amount: +amount, base_price, reasoning: finalReasoning, purpose, split_group: null, split_note: null });
+      const v = withChecks({ ...claimBase, line_items: li, kid_id: kidId, amount: +amount, base_price, reasoning: finalReasoning, purpose, split_group: null, split_note: null });
       const { count, unreadable } = await buildAndDeliver([{ claim: v, kid }], allImages);
       if (unreadable.length) {
         setErr(unreadableMessage(unreadable));
@@ -471,7 +507,7 @@ export default function ClaimBuilder({
       setMsg("Saved your changes and downloaded the updated packet."
         + (count > 1 ? ` It's ${count} files in one .zip. Upload all ${count} to the same submission.` : "")
         + (storeFail ? " (Some files couldn't be stored — check Storage policies.)" : "")
-        + (!itemsSaved && line_items.length ? " (Line items are in this packet but couldn't be saved on the claim yet.)" : ""));
+        + (!itemsSaved && li.length ? " (Line items are in this packet but couldn't be saved on the claim yet.)" : ""));
       router.refresh();
       setTimeout(() => router.push("/dashboard"), 1400);
     } catch (e) {
@@ -504,7 +540,8 @@ export default function ClaimBuilder({
 
       const { images: allImages, missing } = await gatherImages();
       if (missing.length) { setErr(missingMessage(missing, "Nothing was saved yet. ")); setBusy(false); return; }
-      const variants = claimVariants();
+      const li = await ensureLineItems();
+      const variants = claimVariants(li);
       let storeFail = false, itemsFail = false;
 
       for (const v of variants) {
@@ -525,7 +562,7 @@ export default function ClaimBuilder({
           if (!upErr) uploaded.push({ path, kind: im.kind, name: im.name });
         }
         if (uploaded.length) await supabase.from("claims").update({ files: uploaded }).eq("id", row.id);
-        if (line_items.length && !(await saveLineItems(row.id))) itemsFail = true;
+        if (li.length && !(await saveLineItems(row.id, li))) itemsFail = true;
         if (uploaded.length < allImages.length && allImages.length > 0) storeFail = true;
       }
 
@@ -698,7 +735,7 @@ export default function ClaimBuilder({
       </div>
 
       {fields.receipt && (
-        <LineItems orders={lineOrders} setOrders={setLineOrders} onReadAll={readAllReceipts}
+        <LineItems orders={lineOrders} setOrders={setLineOrders} onReadAll={() => readAllReceipts()}
           readBusy={readBusy} readMsg={readMsg} amount={amount} splitOn={splitOn && splitKids.length > 1} />
       )}
 
