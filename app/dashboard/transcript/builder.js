@@ -9,7 +9,7 @@ import {
   letterForNumeric, normalizeScale, profileDefaults, summarizeTranscript, computeGpa, formatGpa,
   formatCredits, creditsEarned, isInProgress, courseCredits, kidFullName, buildTranscriptPdf, transcriptFileName,
   TRANSCRIPT_LAYOUTS, WEIGHTING_METHODS, weightingMethod, defaultWeightingMethod, graduationYear,
-  hsCreditsForCollegeHours, collegeHours, collegeCreditSummary, MAX_CREDITS, MAX_NOTES_CHARS, MAX_TEST_ROWS, suggestSubject, suggestedCredits, suggestedCourses, schoolYearForGrade, creditsBySubject,
+  missingCollegeInfo, hsCreditsForCollegeHours, collegeHours, collegeCreditSummary, MAX_CREDITS, MAX_NOTES_CHARS, MAX_TEST_ROWS, suggestSubject, suggestedCredits, suggestedCourses, schoolYearForGrade, creditsBySubject,
 } from "@/lib/transcript";
 
 const fl = { fontSize: 11.5, marginBottom: 4 };
@@ -396,6 +396,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
       student_address: (draft.student_address || "").trim() || null,
       student_phone: (draft.student_phone || "").trim() || null,
       student_email: (draft.student_email || "").trim() || null,
+      parent_guardian_name: (draft.parent_guardian_name || "").trim() || null,
       transcript_layout: draft.transcript_layout || "grade",
       date_of_birth: draft.date_of_birth || null,
       graduation_date: draft.graduation_date.trim() || null,
@@ -413,16 +414,17 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
     };
     const { data, error } = await supabase.from("transcript_profiles").upsert(row, { onConflict: "kid_id" }).select().single();
     setBusy(false);
-    if (error) { console.error("[transcript] save details failed:", error); setErr(`Couldn't save transcript details. ${friendly(error)}`); return; }
+    if (error) { console.error("[transcript] save details failed:", error); setErr(`Couldn't save student & school info. ${friendly(error)}`); return; }
     setProfiles(prev => ({ ...prev, [kidId]: data }));
     setDirty(false);
-    setMsg("Transcript details saved.");
+    setMsg("Student & school info saved.");
     router.refresh();
   }
 
   async function download(mode) {
     setPdfBusy(mode); setPdfErr("");
     try {
+      if (mode === "transcript" && missing.length) setMsg(`Downloaded. Colleges usually also want the ${listText(missing)}.`);
       const doc = await buildTranscriptPdf({ profile: draft, kid, courses: kidCourses, mode });
       doc.save(transcriptFileName(draft, kid, mode));
     } catch (e) { console.error("[transcript] PDF build failed:", e); setPdfErr("Couldn't build the PDF. Please try again."); }
@@ -431,7 +433,20 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
 
   const setScore = (i, k, v) => setP("test_scores", (draft.test_scores || []).map((t, j) => j === i ? { ...t, [k]: v } : t));
   const setScaleRow = (i, k, v) => setP("grading_scale", rawScale.map((r, j) => j === i ? { ...r, [k]: k === "letter" ? v : v.replace(/[^0-9.]/g, "") } : r));
-  const missing = [!draft.student_full_name && "student's legal name", !draft.school_name && "homeschool name", !draft.administrator_name && "administrator name"].filter(Boolean);
+  const missing = missingCollegeInfo(draft);
+  const listText = (xs) => xs.length > 1 ? `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}` : xs[0];
+  // A clear nudge: colleges expect full student and school contact info.
+  const infoCheck = (onDetails) => missing.length > 0 && (
+    <div className="sans" style={{ marginTop: 12, padding: "10px 12px", background: "#fdf8ec", border: "1px solid #eddcb0", borderRadius: 8, fontSize: 13.5, color: "#5b4a1e" }}>
+      <b>Colleges usually ask for this on a transcript.</b> Still missing: {listText(missing)}.
+      {!onDetails && (
+        <div style={{ marginTop: 8 }}>
+          <button type="button" className="sans" onClick={() => { setTab("details"); window.scrollTo({ top: 0, behavior: "smooth" }); }}
+            style={{ padding: "6px 12px", fontSize: 13, borderColor: "#c9a44a", color: "#6b5216", background: "#fff" }}>Add student &amp; school info →</button>
+        </div>
+      )}
+    </div>
+  );
 
   return (
     <>
@@ -478,9 +493,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
             {pdfBusy === "record" ? "Building…" : "⬇ Grades 6–12 Summary PDF"}
           </button>
         </div>
-        {missing.length > 0 && (
-          <p className="finenote">Before you send it: add the {missing.length > 1 ? `${missing.slice(0, -1).join(", ")} and ${missing[missing.length - 1]}` : missing[0]} under <a href="#" onClick={e => { e.preventDefault(); setTab("details"); }}>Transcript details</a>.</p>
-        )}
+        {infoCheck(false)}
         {msg && <p className="sans" style={{ fontSize: 13, color: "var(--teal)", margin: "10px 0 0" }}>{msg}</p>}
         {pdfErr && <p role="alert" className="sans" style={{ fontSize: 13, color: "var(--red)", margin: "10px 0 0" }}>{pdfErr}</p>}
         {summary.hsCourseCount > 40 && (
@@ -490,7 +503,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
 
       <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
         <button className={tab === "courses" ? "primary" : ""} onClick={() => setTab("courses")}>Grades &amp; Courses (6–12)</button>
-        <button className={tab === "details" ? "primary" : ""} onClick={() => setTab("details")}>Transcript details{dirty ? " •" : ""}</button>
+        <button className={tab === "details" ? "primary" : ""} onClick={() => setTab("details")}>Student &amp; school info{dirty ? " •" : ""}{missing.length ? ` (${missing.length} to add)` : ""}</button>
       </div>
 
       {tab === "courses" && (
@@ -598,21 +611,31 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
 
       {tab === "details" && (
         <div className="card">
-          <h2>Transcript details</h2>
-          <p className="sans muted" style={{ fontSize: 13.5, marginTop: -4 }}>These print on the transcript header and signature block.</p>
+          <h2>Student &amp; school info</h2>
+          <p className="sans muted" style={{ fontSize: 13.5, marginTop: -4 }}>This prints in the Student Information and School Information boxes at the top of the transcript, and in the signature block.</p>
+          {infoCheck(true)}
 
           <h3 style={{ fontSize: 16, margin: "14px 0 8px" }}>Student</h3>
           <div className="row">
             <div><label>Legal name (as it should appear)</label><input value={draft.student_full_name} onChange={e => setP("student_full_name", e.target.value)} placeholder="First Middle Last" /></div>
-            <div><label>Date of birth (optional)</label><input type="date" value={draft.date_of_birth || ""} onChange={e => setP("date_of_birth", e.target.value)} /></div>
+            <div><label>Date of birth</label><input type="date" value={draft.date_of_birth || ""} onChange={e => setP("date_of_birth", e.target.value)} /></div>
             <div><label>Graduation date (expected or actual)</label><input value={draft.graduation_date} onChange={e => setP("graduation_date", e.target.value)} placeholder="May 2028" /></div>
           </div>
           <div className="row" style={{ marginTop: 10 }}>
-            <div style={{ flexBasis: "100%" }}><label>Student address (optional)</label><textarea rows={2} value={draft.student_address} onChange={e => setP("student_address", e.target.value)} placeholder={"123 Main St\nSpringdale, AR 72762"} /></div>
+            <div style={{ flexBasis: "100%" }}><label>Student address</label><textarea rows={2} value={draft.student_address} onChange={e => setP("student_address", e.target.value)} placeholder={"123 Main St\nSpringdale, AR 72762"} /></div>
           </div>
           <div className="row" style={{ marginTop: 10 }}>
-            <div><label>Student phone (optional)</label><input value={draft.student_phone} onChange={e => setP("student_phone", e.target.value)} /></div>
-            <div><label>Student email (optional)</label><input type="email" value={draft.student_email} onChange={e => setP("student_email", e.target.value)} /></div>
+            <div><label>Student phone</label><input type="tel" value={draft.student_phone} onChange={e => setP("student_phone", e.target.value)} /></div>
+            <div><label>Student email</label><input type="email" value={draft.student_email} onChange={e => setP("student_email", e.target.value)} /></div>
+          </div>
+          <div className="row" style={{ marginTop: 10 }}>
+            <div><label>Parent/guardian</label>
+              <input value={draft.parent_guardian_name || ""} onChange={e => setP("parent_guardian_name", e.target.value)} placeholder="Parent's full name" />
+              {!draft.parent_guardian_name && draft.administrator_name && (
+                <button type="button" className="sans" onClick={() => setP("parent_guardian_name", draft.administrator_name)}
+                  style={{ marginTop: 6, padding: "4px 10px", fontSize: 12.5 }}>Same as administrator ({draft.administrator_name})</button>
+              )}
+            </div>
           </div>
 
           <h3 style={{ fontSize: 16, margin: "18px 0 8px" }}>Homeschool</h3>
@@ -621,11 +644,16 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
             <div><label>Administrator (parent who signs)</label><input value={draft.administrator_name} onChange={e => setP("administrator_name", e.target.value)} placeholder="Parent's full name" /></div>
           </div>
           <div className="row" style={{ marginTop: 10 }}>
-            <div style={{ flexBasis: "100%" }}><label>Address (optional)</label><textarea rows={2} value={draft.school_address} onChange={e => setP("school_address", e.target.value)} placeholder={"123 Main St\nSpringdale, AR 72762"} /></div>
+            <div style={{ flexBasis: "100%" }}><label>School address</label><textarea rows={2} value={draft.school_address} onChange={e => setP("school_address", e.target.value)} placeholder={"123 Main St\nSpringdale, AR 72762"} />
+              {!draft.school_address && draft.student_address && (
+                <button type="button" className="sans" onClick={() => setP("school_address", draft.student_address)}
+                  style={{ marginTop: 6, padding: "4px 10px", fontSize: 12.5 }}>Same as student address</button>
+              )}
+            </div>
           </div>
           <div className="row" style={{ marginTop: 10 }}>
-            <div><label>Phone (optional)</label><input value={draft.school_phone} onChange={e => setP("school_phone", e.target.value)} /></div>
-            <div><label>Email (optional)</label><input type="email" value={draft.school_email} onChange={e => setP("school_email", e.target.value)} /></div>
+            <div><label>School phone</label><input type="tel" value={draft.school_phone} onChange={e => setP("school_phone", e.target.value)} /></div>
+            <div><label>School email</label><input type="email" value={draft.school_email} onChange={e => setP("school_email", e.target.value)} /></div>
           </div>
 
           <h3 style={{ fontSize: 16, margin: "18px 0 8px" }}>Transcript layout</h3>

@@ -20,6 +20,7 @@ create table if not exists transcript_profiles (
   student_address       text,
   student_phone         text,
   student_email         text,
+  parent_guardian_name  text,            -- printed in Student Information (defaults to the administrator)
   date_of_birth         text,            -- optional; stored as entered (YYYY-MM-DD from the date picker)
   graduation_date       text,            -- expected or actual, e.g. "May 2028"
   school_name           text,            -- homeschool name, e.g. "Abbott Home Academy"
@@ -41,6 +42,7 @@ create table if not exists transcript_profiles (
 alter table transcript_profiles add column if not exists student_address text;
 alter table transcript_profiles add column if not exists student_phone text;
 alter table transcript_profiles add column if not exists student_email text;
+alter table transcript_profiles add column if not exists parent_guardian_name text;
 alter table transcript_profiles add column if not exists transcript_layout text not null default 'grade';
 alter table transcript_profiles add column if not exists weighting_method text not null default 'bonus';
 
