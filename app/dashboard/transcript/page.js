@@ -39,6 +39,12 @@ export default async function TranscriptPage({ searchParams }) {
   }
   const kids = kidsRes.data;
 
+  // The transcript tool is moving to its own site. Until then it's hidden from
+  // ClearClaim; only families who already started a transcript can reach it,
+  // so they can finish and download.
+  const hasTranscriptData = (profRes.data || []).length > 0 || (courseRes.data || []).length > 0;
+  if (!loadFailed && !setupNeeded && !hasTranscriptData) redirect("/dashboard");
+
   return (
     <>
       <header>
