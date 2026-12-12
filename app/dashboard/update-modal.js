@@ -77,8 +77,8 @@ export default function UpdateModal() {
             </li>
             <li>
               <b>Arkansas families:</b> the transcript uses the state's weighted scale for AP and dual credit
-              (5.0 for the classes of 2026–2030, 6.0 for the class of 2031 and later). You can change this in
-              Transcript details.
+              (5.0 for the classes of 2026–2030, 6.0 for the class of 2031 and later). You can change this under
+              Student &amp; school info.
             </li>
           </ul>
         </div>
