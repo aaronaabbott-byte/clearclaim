@@ -8,7 +8,8 @@ import {
   gradeLabel, gradeFromKid, defaultIncludeOnHs, isOnHsTranscript, isEarlyHsCredit,
   letterForNumeric, normalizeScale, profileDefaults, summarizeTranscript, computeGpa, formatGpa,
   formatCredits, creditsEarned, isInProgress, courseCredits, kidFullName, buildTranscriptPdf, transcriptFileName,
-  TRANSCRIPT_LAYOUTS, MAX_CREDITS, MAX_NOTES_CHARS, MAX_TEST_ROWS, suggestSubject, suggestedCredits, suggestedCourses, schoolYearForGrade, creditsBySubject,
+  TRANSCRIPT_LAYOUTS, WEIGHTING_METHODS, weightingMethod, defaultWeightingMethod, graduationYear,
+  hsCreditsForCollegeHours, collegeHours, collegeCreditSummary, MAX_CREDITS, MAX_NOTES_CHARS, MAX_TEST_ROWS, suggestSubject, suggestedCredits, suggestedCourses, schoolYearForGrade, creditsBySubject,
 } from "@/lib/transcript";
 
 const fl = { fontSize: 11.5, marginBottom: 4 };
@@ -41,7 +42,7 @@ function blankCourse(gradeLevel, schoolYear) {
   return {
     grade_level: gradeLevel, school_year: schoolYear, term: "Full Year", subject_area: "",
     course_title: "", course_level: "Standard", letter_grade: "IP", numeric_grade: "", credits: "1",
-    include_on_hs_transcript: defaultIncludeOnHs(gradeLevel), institution: "",
+    include_on_hs_transcript: defaultIncludeOnHs(gradeLevel), institution: "", college_credit_hours: "",
   };
 }
 
@@ -52,6 +53,7 @@ function CourseForm({ initial, scale, mode = "add", onSubmit, onCancel, busy, ex
   const [c, setC] = useState(initial);
   const [subjectTouched, setSubjectTouched] = useState(!!initial.subject_area);
   const [creditsTouched, setCreditsTouched] = useState(mode === "edit");
+  const [hrsOther, setHrsOther] = useState(!["", "3", "4"].includes(String(initial.college_credit_hours ?? "")));
   const [includeTouched, setIncludeTouched] = useState(mode === "edit");
   const [letterTouched, setLetterTouched] = useState(mode === "edit");
   const [more, setMore] = useState(mode === "edit" && !!(initial.numeric_grade !== "" && initial.numeric_grade != null || initial.institution || initial.term !== "Full Year"));
@@ -70,6 +72,14 @@ function CourseForm({ initial, scale, mode = "add", onSubmit, onCancel, busy, ex
       return next;
     });
     setProblem("");
+  }
+  function setCollegeHours(v) {
+    setC(prev => {
+      const next = { ...prev, college_credit_hours: v };
+      const hs = hsCreditsForCollegeHours(v);
+      if (hs && !creditsTouched) next.credits = String(hs);
+      return next;
+    });
   }
   function setGradeLevel(v) {
     const g = Number(v);
@@ -146,7 +156,10 @@ function CourseForm({ initial, scale, mode = "add", onSubmit, onCancel, busy, ex
           </div>
         </div>
         <div><label style={fl}>Level</label>
-          <Choice label="Course level" value={c.course_level} onChange={v => set("course_level", v)}
+          <Choice label="Course level" value={c.course_level} onChange={v => {
+              set("course_level", v);
+              if (v === "Dual Enrollment" && !c.college_credit_hours) setCollegeHours("3");
+            }}
             options={[{ value: "Standard", label: "Standard" }, { value: "Honors", label: "Honors" }, { value: "AP", label: "AP" }, { value: "Dual Enrollment", label: "Dual credit" }]} />
         </div>
       </div>
@@ -163,9 +176,26 @@ function CourseForm({ initial, scale, mode = "add", onSubmit, onCancel, busy, ex
           </select></div>
       </div>
 
-      {c.course_level === "Dual Enrollment" && !more && (
-        <div style={{ marginTop: 10 }}><label style={fl}>College (prints as a footnote)</label>
-          <input value={c.institution || ""} onChange={e => set("institution", e.target.value)} placeholder="e.g. NorthWest Arkansas Community College" /></div>
+      {c.course_level === "Dual Enrollment" && (
+        <div style={{ marginTop: 12, padding: "10px 12px", border: "1px solid #dfe6ef", borderRadius: 8, background: "#fff" }}>
+          <div className="sans" style={{ fontSize: 13, fontWeight: 700, color: "var(--navy)", marginBottom: 6 }}>College credit</div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 10 }}>
+            <div><label style={fl}>College</label>
+              <input value={c.institution || ""} onChange={e => set("institution", e.target.value)} placeholder="e.g. NorthWest Arkansas Community College" /></div>
+            <div><label style={fl}>College credit hours</label>
+              <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                <Choice label="College credit hours" value={hrsOther ? "other" : String(c.college_credit_hours ?? "")}
+                  options={[{ value: "3", label: "3 hrs" }, { value: "4", label: "4 hrs" }, { value: "other", label: "Other" }]}
+                  onChange={v => { setHrsOther(v === "other"); setCollegeHours(v === "other" ? "" : v); }} />
+                {hrsOther && <input value={c.college_credit_hours ?? ""} onChange={e => setCollegeHours(e.target.value.replace(/[^0-9.]/g, ""))}
+                  inputMode="decimal" placeholder="e.g. 1" aria-label="College credit hours" style={{ width: 70 }} />}
+              </div>
+            </div>
+          </div>
+          <p className="finenote" style={{ marginTop: 6 }}>
+            We fill in the high school credits for you: 3 college hours = 1 high school credit (the Arkansas rule, and a common standard elsewhere). You can change it above.
+          </p>
+        </div>
       )}
 
       {middle && (
@@ -186,8 +216,8 @@ function CourseForm({ initial, scale, mode = "add", onSubmit, onCancel, busy, ex
             <select value={c.term} onChange={e => set("term", e.target.value)}>{TERMS.map(t => <option key={t}>{t}</option>)}</select></div>
           <div><label style={fl}>School year</label>
             <input value={c.school_year || ""} onChange={e => set("school_year", e.target.value)} placeholder="2026–2027" /></div>
-          <div style={{ gridColumn: "1 / -1" }}><label style={fl}>Taken at (college, co-op, online school, or an exam like CLEP)</label>
-            <input value={c.institution || ""} onChange={e => set("institution", e.target.value)} placeholder="Leave blank if taught at home" /></div>
+          {c.course_level !== "Dual Enrollment" && <div style={{ gridColumn: "1 / -1" }}><label style={fl}>Taken at (college, co-op, online school, or an exam like CLEP)</label>
+            <input value={c.institution || ""} onChange={e => set("institution", e.target.value)} placeholder="Leave blank if taught at home" /></div>}
           {!middle && (
             <label className="sans" style={{ gridColumn: "1 / -1", display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "var(--ink)", fontWeight: 500, cursor: "pointer" }}>
               <input type="checkbox" style={{ width: "auto" }} checked={!!c.include_on_hs_transcript}
@@ -217,7 +247,15 @@ function Stat({ label, value, sub }) {
   );
 }
 
-export default function TranscriptBuilder({ kids = [], userId, initialProfiles = [], initialCourses = [], initialKidId = "" }) {
+// Profile for the form. A student with no saved details gets the weighting
+// that fits the family's state and the student's graduating class.
+function initialDraft(kid, saved, userState) {
+  const d = profileDefaults(kid, saved);
+  if (!saved || !saved.weighting_method) d.weighting_method = defaultWeightingMethod(userState, graduationYear(d.graduation_date, kid?.grade));
+  return d;
+}
+
+export default function TranscriptBuilder({ kids = [], userId, initialProfiles = [], initialCourses = [], initialKidId = "", userState = "" }) {
   const supabase = createClient();
   const router = useRouter();
   const errRef = useRef(null);
@@ -226,7 +264,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
   const [courses, setCourses] = useState(initialCourses);
   const [profiles, setProfiles] = useState(() => Object.fromEntries(initialProfiles.map(p => [p.kid_id, p])));
   const kid = kids.find(k => k.id === kidId);
-  const [draft, setDraft] = useState(() => profileDefaults(kid, profiles[kidId]));
+  const [draft, setDraft] = useState(() => initialDraft(kid, profiles[kidId], userState));
   const [dirty, setDirty] = useState(false);
   const [addingGrade, setAddingGrade] = useState(null);
   const [showMiddle, setShowMiddle] = useState(() => courses.some(c => c.kid_id === kidId && Number(c.grade_level) < 9) || gradeFromKid(kid, 9) < 9);
@@ -241,10 +279,14 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
   // Raw rows for the scale editor so "3." and "3.7" can be typed freely.
   const rawScale = Array.isArray(draft.grading_scale) && draft.grading_scale.length ? draft.grading_scale : scale;
   const weighted = draft.weighted_gpa_enabled !== false;
+  const method = draft.weighting_method || "bonus";
+  const isArkansas = String(userState || "").toUpperCase() === "AR";
+  const gradYear = graduationYear(draft.graduation_date, kid?.grade);
   const kidCourses = useMemo(() => courses.filter(c => c.kid_id === kidId), [courses, kidId]);
-  const summary = useMemo(() => summarizeTranscript(kidCourses, { scale, weighted, mode: "record" }), [kidCourses, scale, weighted]);
+  const summary = useMemo(() => summarizeTranscript(kidCourses, { scale, weighted, method, mode: "record" }), [kidCourses, scale, weighted, method]);
   const cum = summary.cumulative;
   const bySubject = useMemo(() => creditsBySubject(kidCourses), [kidCourses]);
+  const college = useMemo(() => collegeCreditSummary(kidCourses.filter(isOnHsTranscript)), [kidCourses]);
 
   // Bring any error into view so it isn't missed off-screen.
   useEffect(() => { if (err) errRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }); }, [err]);
@@ -264,7 +306,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
   function pickKid(id) {
     if (dirty && !window.confirm("You have unsaved transcript details for this student. Switch anyway?")) return;
     const k = kids.find(x => x.id === id);
-    setKidId(id); setDraft(profileDefaults(k, profiles[id])); setDirty(false);
+    setKidId(id); setDraft(initialDraft(k, profiles[id], userState)); setDirty(false);
     setAddingGrade(null); setEditingId(null); setMsg(""); setErr("");
     setShowMiddle(courses.some(c => c.kid_id === id && Number(c.grade_level) < 9) || gradeFromKid(k, 9) < 9);
   }
@@ -284,6 +326,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
       credits: Number(c.credits) || 0,
       include_on_hs_transcript: !!c.include_on_hs_transcript,
       institution: (c.institution || "").trim() || null,
+      college_credit_hours: c.course_level === "Dual Enrollment" && Number(c.college_credit_hours) > 0 ? Number(c.college_credit_hours) : null,
     };
   }
 
@@ -363,6 +406,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
       administrator_name: draft.administrator_name.trim() || null,
       grading_scale: normalizeScale(draft.grading_scale),
       weighted_gpa_enabled: draft.weighted_gpa_enabled !== false,
+      weighting_method: method,
       test_scores: (draft.test_scores || []).filter(t => (t.test || "").trim() || (t.score || "").trim()).slice(0, MAX_TEST_ROWS),
       notes: draft.notes.trim().slice(0, MAX_NOTES_CHARS) || null,
       updated_at: new Date().toISOString(),
@@ -412,9 +456,12 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
 
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10, marginTop: 14 }}>
           <Stat label="Unweighted GPA" value={formatGpa(cum.unweighted)} sub="High school courses" />
-          {weighted && <Stat label="Weighted GPA" value={formatGpa(cum.weighted)} sub="Honors +0.5, AP/DE +1.0" />}
+          {weighted && <Stat label="Weighted GPA" value={formatGpa(cum.weighted)} sub={weightingMethod(method).short} />}
           <Stat label="Total HS Credits" value={formatCredits(cum.creditsEarned)}
             sub={cum.creditsInProgress > 0 ? `${formatCredits(cum.creditsInProgress)} in progress` : `${summary.hsCourseCount} course${summary.hsCourseCount === 1 ? "" : "s"}`} />
+          {(college.total > 0 || college.inProgress > 0) && (
+            <Stat label="College Credit Hours" value={String(college.total)} sub={college.inProgress ? `${college.inProgress} in progress` : "Dual/concurrent credit"} />
+          )}
         </div>
 
         {bySubject.length > 0 && (
@@ -473,8 +520,8 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
             const list = kidCourses.filter(c => Number(c.grade_level) === g)
               .sort((a, b) => ((a.sort_order ?? 1e9) - (b.sort_order ?? 1e9)) || String(a.created_at || "").localeCompare(String(b.created_at || "")));
             const hsList = list.filter(isOnHsTranscript);
-            const t = computeGpa(g >= 9 ? hsList : list, { scale, weighted });
-            const cumThrough = computeGpa(kidCourses.filter(c => isOnHsTranscript(c) && Number(c.grade_level) <= g), { scale, weighted });
+            const t = computeGpa(g >= 9 ? hsList : list, { scale, weighted, method });
+            const cumThrough = computeGpa(kidCourses.filter(c => isOnHsTranscript(c) && Number(c.grade_level) <= g), { scale, weighted, method });
             const years = [...new Set(list.map(c => c.school_year).filter(Boolean))];
             const yearLabel = years.length ? years.join(", ") : schoolYearForGrade(kid?.grade, g);
             const ipCount = list.filter(isInProgress).length;
@@ -500,7 +547,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
                 {list.map(c => editingId === c.id ? (
                   <div key={c.id} style={{ marginBottom: 10 }}>
                     <CourseForm key={`edit-${c.id}`} mode="edit" scale={scale} busy={busy} kidGrade={kid?.grade}
-                      initial={{ ...c, numeric_grade: c.numeric_grade ?? "", credits: String(c.credits ?? ""), letter_grade: c.letter_grade || "IP", institution: c.institution || "", subject_area: c.subject_area || "" }}
+                      initial={{ ...c, numeric_grade: c.numeric_grade ?? "", credits: String(c.credits ?? ""), letter_grade: c.letter_grade || "IP", institution: c.institution || "", subject_area: c.subject_area || "", college_credit_hours: c.college_credit_hours ?? "" }}
                       onSubmit={v => updateCourse(c.id, v)} onCancel={() => setEditingId(null)} />
                   </div>
                 ) : (
@@ -513,6 +560,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
                       <div className="muted sans" style={{ fontSize: 12.5 }}>
                         {[c.subject_area, c.course_level !== "Standard" ? (c.course_level === "Dual Enrollment" ? "Dual credit" : c.course_level) : null,
                           c.term !== "Full Year" ? c.term : null, c.institution ? `at ${c.institution}` : null,
+                          collegeHours(c) ? `${collegeHours(c)} college hrs` : null,
                           isInProgress(c) ? `${formatCredits(courseCredits(c))} cr when complete` : `${formatCredits(creditsEarned(c))} cr`].filter(Boolean).join(" · ")}
                       </div>
                     </button>
@@ -594,8 +642,25 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
           <h3 style={{ fontSize: 16, margin: "18px 0 8px" }}>Grading</h3>
           <label className="sans" style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, color: "var(--ink)", fontWeight: 500, cursor: "pointer" }}>
             <input type="checkbox" style={{ width: "auto" }} checked={weighted} onChange={e => setP("weighted_gpa_enabled", e.target.checked)} />
-            Show a weighted GPA (+0.5 Honors, +1.0 AP and Dual Enrollment)
+            Show a weighted GPA for Honors, AP, and dual credit courses
           </label>
+          {weighted && (
+            <div className="sans" style={{ display: "grid", gap: 6, margin: "8px 0 0 24px" }}>
+              {WEIGHTING_METHODS.map(m => (
+                <label key={m.id} style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 13.5, color: "var(--ink)", fontWeight: 500, cursor: "pointer", margin: 0 }}>
+                  <input type="radio" name="wmethod" style={{ width: "auto", marginTop: 4 }} checked={method === m.id} onChange={() => setP("weighting_method", m.id)} />
+                  <span>{m.label}</span>
+                </label>
+              ))}
+              {isArkansas && (
+                <p className="finenote" style={{ margin: "2px 0 0" }}>
+                  Arkansas public schools weight AP, dual credit, and approved Honors courses on a 5.0 scale for the classes of 2026–2030.
+                  A 6.0 scale is proposed for the class of 2031 and later. {gradYear ? `We picked the scale for a ${gradYear} graduate.` : "Add a graduation date and we'll pick the matching scale."} Using
+                  the same scale makes your GPA easy to compare.
+                </p>
+              )}
+            </div>
+          )}
           <div className="row" style={{ marginTop: 10 }}>
             <div><label>Scale preset</label>
               <select value="" onChange={e => { const p = SCALE_PRESETS.find(x => x.id === e.target.value); if (p) setP("grading_scale", p.scale); }}>

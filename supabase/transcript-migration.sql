@@ -28,7 +28,8 @@ create table if not exists transcript_profiles (
   school_email          text,
   administrator_name    text,            -- parent/administrator who signs the transcript
   grading_scale         jsonb,           -- [{letter, min, points}]; null = standard 10-point 4.0 scale
-  weighted_gpa_enabled  boolean not null default true,  -- +0.5 Honors, +1.0 AP / Dual Enrollment
+  weighted_gpa_enabled  boolean not null default true,
+  weighting_method      text not null default 'bonus',  -- bonus (+0.5 H / +1.0 AP, DE) | ar5 (Arkansas 5.0) | ar6 (Arkansas 6.0, class of 2031+)
   test_scores           jsonb not null default '[]'::jsonb,  -- [{test, score, date}] e.g. ACT, SAT, CLT
   notes                 text,            -- honors, awards, other notes (one per line)
   transcript_layout     text not null default 'grade',  -- grade | subject
@@ -41,6 +42,7 @@ alter table transcript_profiles add column if not exists student_address text;
 alter table transcript_profiles add column if not exists student_phone text;
 alter table transcript_profiles add column if not exists student_email text;
 alter table transcript_profiles add column if not exists transcript_layout text not null default 'grade';
+alter table transcript_profiles add column if not exists weighting_method text not null default 'bonus';
 
 -- One profile per student (the app upserts on kid_id).
 create unique index if not exists transcript_profiles_kid_id_key on transcript_profiles(kid_id);
@@ -77,11 +79,13 @@ create table if not exists transcript_courses (
   credits                   numeric not null default 1.0 check (credits > 0 and credits <= 10),
   include_on_hs_transcript  boolean not null default true,  -- app sets false for 6–8 unless the parent marks HS credit
   institution               text,        -- optional: college / provider / exam (CLEP); printed as a footnote
+  college_credit_hours      numeric check (college_credit_hours is null or (college_credit_hours > 0 and college_credit_hours <= 30)),  -- dual/concurrent credit: semester hours earned at the college
   sort_order                integer,
   created_at                timestamptz not null default now()
 );
 
 alter table transcript_courses add column if not exists institution text;
+alter table transcript_courses add column if not exists college_credit_hours numeric;
 
 create index if not exists transcript_courses_kid_idx on transcript_courses(kid_id, grade_level, sort_order);
 create index if not exists transcript_courses_user_id_idx on transcript_courses(user_id);

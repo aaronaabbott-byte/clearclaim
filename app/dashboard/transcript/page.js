@@ -17,6 +17,9 @@ export default async function TranscriptPage({ searchParams }) {
     .order("sort_order", { ascending: true, nullsFirst: false })
     .order("created_at", { ascending: true });
 
+  // The family's state picks a sensible default weighting (Arkansas 5.0/6.0).
+  const { data: userProfile } = await supabase.from("profiles").select("state").eq("user_id", user.id).maybeSingle();
+
   const [profRes, courseRes] = await Promise.all([
     supabase.from("transcript_profiles").select("*"),
     supabase.from("transcript_courses").select("*")
@@ -65,6 +68,7 @@ export default async function TranscriptPage({ searchParams }) {
             userId={user.id}
             initialProfiles={profRes.data || []}
             initialCourses={courseRes.data || []}
+            userState={userProfile?.state || ""}
             initialKidId={typeof searchParams?.kid === "string" ? searchParams.kid : ""}
           />
         )}
