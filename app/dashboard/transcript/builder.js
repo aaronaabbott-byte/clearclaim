@@ -655,7 +655,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
               {isArkansas && (
                 <p className="finenote" style={{ margin: "2px 0 0" }}>
                   Arkansas public schools weight AP, dual credit, and approved Honors courses on a 5.0 scale for the classes of 2026–2030.
-                  A 6.0 scale is proposed for the class of 2031 and later. {gradYear ? `We picked the scale for a ${gradYear} graduate.` : "Add a graduation date and we'll pick the matching scale."} Using
+                  The class of 2031 and later moves to a 6.0 scale starting in the 2027–28 school year. {gradYear ? `We picked the scale for a ${gradYear} graduate.` : "Add a graduation date and we'll pick the matching scale."} Using
                   the same scale makes your GPA easy to compare.
                 </p>
               )}
