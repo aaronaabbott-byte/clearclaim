@@ -1,5 +1,6 @@
 "use client";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
 import {
@@ -7,7 +8,7 @@ import {
   gradeLabel, gradeFromKid, defaultIncludeOnHs, isOnHsTranscript, isEarlyHsCredit,
   letterForNumeric, normalizeScale, profileDefaults, summarizeTranscript, computeGpa, formatGpa,
   formatCredits, creditsEarned, isInProgress, courseCredits, kidFullName, buildTranscriptPdf, transcriptFileName,
-  TRANSCRIPT_LAYOUTS, suggestSubject, suggestedCredits, suggestedCourses, schoolYearForGrade, creditsBySubject,
+  TRANSCRIPT_LAYOUTS, MAX_CREDITS, MAX_NOTES_CHARS, MAX_TEST_ROWS, suggestSubject, suggestedCredits, suggestedCourses, schoolYearForGrade, creditsBySubject,
 } from "@/lib/transcript";
 
 const fl = { fontSize: 11.5, marginBottom: 4 };
@@ -47,7 +48,7 @@ function blankCourse(gradeLevel, schoolYear) {
 // Add / edit form for one course. In "add" mode it stays open after saving so
 // a parent can enter a whole year in a row; the grade level and school year
 // carry over and focus jumps back to the course name.
-function CourseForm({ initial, scale, mode = "add", onSubmit, onCancel, busy, existing = [] }) {
+function CourseForm({ initial, scale, mode = "add", onSubmit, onCancel, busy, existing = [], kidGrade }) {
   const [c, setC] = useState(initial);
   const [subjectTouched, setSubjectTouched] = useState(!!initial.subject_area);
   const [creditsTouched, setCreditsTouched] = useState(mode === "edit");
@@ -72,7 +73,11 @@ function CourseForm({ initial, scale, mode = "add", onSubmit, onCancel, busy, ex
   }
   function setGradeLevel(v) {
     const g = Number(v);
-    setC(prev => ({ ...prev, grade_level: g, include_on_hs_transcript: includeTouched ? prev.include_on_hs_transcript : defaultIncludeOnHs(g) }));
+    setC(prev => ({
+      ...prev, grade_level: g,
+      school_year: schoolYearForGrade(kidGrade, g),
+      include_on_hs_transcript: includeTouched ? prev.include_on_hs_transcript : defaultIncludeOnHs(g),
+    }));
   }
   function setNumeric(v) {
     const clean = v.replace(/[^0-9.]/g, "");
@@ -82,9 +87,12 @@ function CourseForm({ initial, scale, mode = "add", onSubmit, onCancel, busy, ex
   async function submit(e) {
     e.preventDefault();
     if (!c.course_title.trim()) { setProblem("Enter a course name."); titleRef.current?.focus(); return; }
-    if (!(Number(c.credits) >= 0) || String(c.credits).trim() === "") { setProblem("Enter the credits (usually 1 for a full year, 0.5 for a semester)."); return; }
-    const ok = await onSubmit({ ...c, subject_area: c.subject_area || "Electives" });
-    if (ok && mode === "add") {
+    const cr = Number(c.credits);
+    if (String(c.credits).trim() === "" || !(cr > 0)) { setProblem("Enter the credits (usually 1 for a full year, 0.5 for a semester)."); return; }
+    if (cr > MAX_CREDITS) { setProblem(`Credits can't be more than ${MAX_CREDITS} for one course.`); return; }
+    const res = await onSubmit({ ...c, subject_area: c.subject_area || "Electives" });
+    if (res !== true) { setSaved(""); setProblem(typeof res === "string" ? res : "Couldn't save. Please try again."); return; }
+    if (mode === "add") {
       setSaved(`Added ${c.course_title.trim()}. Add the next one, or tap Done.`);
       setC(prev => ({ ...blankCourse(prev.grade_level, prev.school_year), include_on_hs_transcript: prev.include_on_hs_transcript }));
       setSubjectTouched(false); setCreditsTouched(false); setLetterTouched(false);
@@ -211,6 +219,8 @@ function Stat({ label, value, sub }) {
 
 export default function TranscriptBuilder({ kids = [], userId, initialProfiles = [], initialCourses = [], initialKidId = "" }) {
   const supabase = createClient();
+  const router = useRouter();
+  const errRef = useRef(null);
   const [kidId, setKidId] = useState(kids.some(k => k.id === initialKidId) ? initialKidId : (kids[0]?.id || ""));
   const [tab, setTab] = useState("courses");
   const [courses, setCourses] = useState(initialCourses);
@@ -225,13 +235,19 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
   const [pdfBusy, setPdfBusy] = useState("");
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
+  const [pdfErr, setPdfErr] = useState("");
 
-  const scale = normalizeScale(draft.grading_scale);
+  const scale = useMemo(() => normalizeScale(draft.grading_scale), [draft.grading_scale]);
+  // Raw rows for the scale editor so "3." and "3.7" can be typed freely.
+  const rawScale = Array.isArray(draft.grading_scale) && draft.grading_scale.length ? draft.grading_scale : scale;
   const weighted = draft.weighted_gpa_enabled !== false;
   const kidCourses = useMemo(() => courses.filter(c => c.kid_id === kidId), [courses, kidId]);
   const summary = useMemo(() => summarizeTranscript(kidCourses, { scale, weighted, mode: "record" }), [kidCourses, scale, weighted]);
   const cum = summary.cumulative;
   const bySubject = useMemo(() => creditsBySubject(kidCourses), [kidCourses]);
+
+  // Bring any error into view so it isn't missed off-screen.
+  useEffect(() => { if (err) errRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }); }, [err]);
 
   if (kids.length === 0) {
     return (
@@ -271,15 +287,26 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
     };
   }
 
+  // Plain-language reason for a failed save, for the inline message.
+  function friendly(error) {
+    const m = String(error?.message || "");
+    if (/JWT|auth|session/i.test(m)) return "Your sign-in may have expired. Refresh the page and try again.";
+    if (/network|fetch|Failed to fetch/i.test(m)) return "Check your internet connection and try again.";
+    if (/check constraint/i.test(m)) return "One of the values isn't allowed. Check the credits and grade.";
+    return "Please try again.";
+  }
+  function saveError(error, lead) { return `${lead} ${friendly(error)}`; }
+
   async function addCourse(c) {
     setBusy(true); setErr(""); setMsg("");
     const maxSort = kidCourses.reduce((m, x) => Math.max(m, x.sort_order ?? 0), 0);
     const { data, error } = await supabase.from("transcript_courses")
       .insert({ ...toRow(c), user_id: userId, kid_id: kidId, sort_order: maxSort + 1 }).select().single();
     setBusy(false);
-    if (error) { setErr("Couldn't save that course. Please try again."); return false; }
+    if (error) { console.error("[transcript] add course failed:", error); return saveError(error, "Couldn't save that course."); }
     setCourses(prev => [...prev, data]);
     if (Number(data.grade_level) !== addingGrade) setAddingGrade(Number(data.grade_level));
+    router.refresh();
     return true;
   }
 
@@ -287,18 +314,25 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
   async function quickGrade(c, letter) {
     setErr("");
     const prevCourses = courses;
-    setCourses(prev => prev.map(x => x.id === c.id ? { ...x, letter_grade: letter } : x));
-    const { error } = await supabase.from("transcript_courses").update({ letter_grade: letter }).eq("id", c.id);
-    if (error) { setCourses(prevCourses); setErr("Couldn't save that grade. Please try again."); }
+    // A typed score no longer matches a hand-picked letter, so clear it.
+    setCourses(prev => prev.map(x => x.id === c.id ? { ...x, letter_grade: letter, numeric_grade: null } : x));
+    const { error } = await supabase.from("transcript_courses").update({ letter_grade: letter, numeric_grade: null }).eq("id", c.id);
+    if (error) {
+      console.error("[transcript] grade update failed:", error);
+      setCourses(prevCourses); setErr(`Couldn't save the grade for ${c.course_title}. ${friendly(error)}`);
+      return;
+    }
+    router.refresh();
   }
 
   async function updateCourse(id, c) {
     setBusy(true); setErr(""); setMsg("");
     const { data, error } = await supabase.from("transcript_courses").update(toRow(c)).eq("id", id).select().single();
     setBusy(false);
-    if (error) { setErr("Couldn't save your changes. Please try again."); return false; }
+    if (error) { console.error("[transcript] update course failed:", error); return saveError(error, "Couldn't save your changes."); }
     setCourses(prev => prev.map(x => x.id === id ? data : x));
     setEditingId(null);
+    router.refresh();
     return true;
   }
 
@@ -306,8 +340,9 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
     if (!window.confirm(`Delete "${c.course_title}"? This can't be undone.`)) return;
     setErr(""); setMsg("");
     const { error } = await supabase.from("transcript_courses").delete().eq("id", c.id);
-    if (error) { setErr("Couldn't delete that course. Please try again."); return; }
+    if (error) { console.error("[transcript] delete course failed:", error); setErr(`Couldn't delete ${c.course_title}. ${friendly(error)}`); return; }
     setCourses(prev => prev.filter(x => x.id !== c.id));
+    router.refresh();
   }
 
   async function saveProfile() {
@@ -328,29 +363,30 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
       administrator_name: draft.administrator_name.trim() || null,
       grading_scale: normalizeScale(draft.grading_scale),
       weighted_gpa_enabled: draft.weighted_gpa_enabled !== false,
-      test_scores: (draft.test_scores || []).filter(t => (t.test || "").trim() || (t.score || "").trim()),
-      notes: draft.notes.trim() || null,
+      test_scores: (draft.test_scores || []).filter(t => (t.test || "").trim() || (t.score || "").trim()).slice(0, MAX_TEST_ROWS),
+      notes: draft.notes.trim().slice(0, MAX_NOTES_CHARS) || null,
       updated_at: new Date().toISOString(),
     };
     const { data, error } = await supabase.from("transcript_profiles").upsert(row, { onConflict: "kid_id" }).select().single();
     setBusy(false);
-    if (error) { setErr("Couldn't save transcript details. Please try again."); return; }
+    if (error) { console.error("[transcript] save details failed:", error); setErr(`Couldn't save transcript details. ${friendly(error)}`); return; }
     setProfiles(prev => ({ ...prev, [kidId]: data }));
     setDirty(false);
     setMsg("Transcript details saved.");
+    router.refresh();
   }
 
   async function download(mode) {
-    setPdfBusy(mode); setErr("");
+    setPdfBusy(mode); setPdfErr("");
     try {
       const doc = await buildTranscriptPdf({ profile: draft, kid, courses: kidCourses, mode });
       doc.save(transcriptFileName(draft, kid, mode));
-    } catch (e) { setErr("Couldn't build the PDF. Please try again."); }
+    } catch (e) { console.error("[transcript] PDF build failed:", e); setPdfErr("Couldn't build the PDF. Please try again."); }
     setPdfBusy("");
   }
 
   const setScore = (i, k, v) => setP("test_scores", (draft.test_scores || []).map((t, j) => j === i ? { ...t, [k]: v } : t));
-  const setScaleRow = (i, k, v) => setP("grading_scale", scale.map((r, j) => j === i ? { ...r, [k]: k === "letter" ? v : v.replace(/[^0-9.]/g, "") } : r));
+  const setScaleRow = (i, k, v) => setP("grading_scale", rawScale.map((r, j) => j === i ? { ...r, [k]: k === "letter" ? v : v.replace(/[^0-9.]/g, "") } : r));
   const missing = [!draft.student_full_name && "student's legal name", !draft.school_name && "homeschool name", !draft.administrator_name && "administrator name"].filter(Boolean);
 
   return (
@@ -399,7 +435,10 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
           <p className="finenote">Before you send it: add the {missing.length > 1 ? `${missing.slice(0, -1).join(", ")} and ${missing[missing.length - 1]}` : missing[0]} under <a href="#" onClick={e => { e.preventDefault(); setTab("details"); }}>Transcript details</a>.</p>
         )}
         {msg && <p className="sans" style={{ fontSize: 13, color: "var(--teal)", margin: "10px 0 0" }}>{msg}</p>}
-        {err && <p className="sans" style={{ fontSize: 13, color: "var(--red)", margin: "10px 0 0" }}>{err}</p>}
+        {pdfErr && <p role="alert" className="sans" style={{ fontSize: 13, color: "var(--red)", margin: "10px 0 0" }}>{pdfErr}</p>}
+        {summary.hsCourseCount > 40 && (
+          <p className="finenote">This is a long record ({summary.hsCourseCount} high school courses), so the transcript may run onto a second page.</p>
+        )}
       </div>
 
       <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
@@ -417,6 +456,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
               Show middle school (6th–8th)
             </label>
           </div>
+          {err && <p ref={errRef} role="alert" className="sans" style={{ fontSize: 13.5, color: "var(--red)", margin: "10px 0 0", padding: "8px 12px", background: "#fdf2f1", border: "1px solid #efc9c5", borderRadius: 8 }}>{err}</p>}
 
           {kidCourses.length === 0 && (
             <div className="sans" style={{ marginTop: 12, padding: "12px 14px", background: "#f7f9fc", border: "1px solid var(--line)", borderRadius: 10, fontSize: 13.5 }}>
@@ -459,7 +499,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
 
                 {list.map(c => editingId === c.id ? (
                   <div key={c.id} style={{ marginBottom: 10 }}>
-                    <CourseForm key={`edit-${c.id}`} mode="edit" scale={scale} busy={busy}
+                    <CourseForm key={`edit-${c.id}`} mode="edit" scale={scale} busy={busy} kidGrade={kid?.grade}
                       initial={{ ...c, numeric_grade: c.numeric_grade ?? "", credits: String(c.credits ?? ""), letter_grade: c.letter_grade || "IP", institution: c.institution || "", subject_area: c.subject_area || "" }}
                       onSubmit={v => updateCourse(c.id, v)} onCancel={() => setEditingId(null)} />
                   </div>
@@ -489,7 +529,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
                 ))}
 
                 {addingGrade === g ? (
-                  <CourseForm key={`add-${kidId}-${g}`} mode="add" scale={scale} busy={busy} existing={list}
+                  <CourseForm key={`add-${kidId}-${g}`} mode="add" scale={scale} busy={busy} existing={list} kidGrade={kid?.grade}
                     initial={blankCourse(g, schoolYearForGrade(kid?.grade, g))}
                     onSubmit={addCourse} onCancel={() => setAddingGrade(null)} />
                 ) : (
@@ -565,7 +605,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
             </div>
           </div>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(190px, 1fr))", gap: 6, marginTop: 10 }}>
-            {scale.map((r, i) => (
+            {rawScale.map((r, i) => (
               <div key={i} className="sans" style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
                 <b style={{ width: 26 }}>{r.letter}</b>
                 <span className="muted">from</span>
@@ -591,15 +631,22 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
             </div>
           ))}
           <datalist id="cc-tests"><option value="ACT" /><option value="SAT" /><option value="CLT" /><option value="PSAT/NMSQT" /><option value="AP Exam" /></datalist>
-          <button type="button" style={small} onClick={() => setP("test_scores", [...(draft.test_scores || []), { test: "", score: "", date: "" }])}>+ Add a test score</button>
+          {(draft.test_scores || []).length < MAX_TEST_ROWS ? (
+            <button type="button" style={small} onClick={() => setP("test_scores", [...(draft.test_scores || []), { test: "", score: "", date: "" }])}>+ Add a test score</button>
+          ) : (
+            <p className="finenote">Up to {MAX_TEST_ROWS} test scores fit on the transcript. List your best or most recent.</p>
+          )}
 
           <h3 style={{ fontSize: 16, margin: "18px 0 8px" }}>Honors, awards &amp; notes (optional)</h3>
-          <textarea rows={3} value={draft.notes} onChange={e => setP("notes", e.target.value)} placeholder="Awards, honors, service hours, or other notes for admissions" />
+          <textarea rows={3} maxLength={MAX_NOTES_CHARS} value={draft.notes} onChange={e => setP("notes", e.target.value.slice(0, MAX_NOTES_CHARS))} placeholder={"One per line, e.g.\nNational Merit Commended Scholar\n120 hours of community service"} />
+          <p className="finenote">{(draft.notes || "").length}/{MAX_NOTES_CHARS} characters. Put each honor on its own line; about 8 short lines fit on the one-page transcript.</p>
 
           <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 16, flexWrap: "wrap" }}>
             <button className="primary" onClick={saveProfile} disabled={busy}>{busy ? "Saving…" : "Save transcript details"}</button>
             {dirty && <span className="finenote" style={{ margin: 0 }}>Unsaved changes. Downloads use what's on screen.</span>}
           </div>
+          {err && <p ref={errRef} role="alert" className="sans" style={{ fontSize: 13.5, color: "var(--red)", margin: "10px 0 0", padding: "8px 12px", background: "#fdf2f1", border: "1px solid #efc9c5", borderRadius: 8 }}>{err}</p>}
+
         </div>
       )}
     </>

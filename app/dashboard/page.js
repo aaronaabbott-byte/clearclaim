@@ -243,7 +243,20 @@ export default async function Dashboard() {
           )}
         </div>
 
-        <Collapsible title="Tools &amp; references" subtitle="Syllabi, grades & transcripts, documents, and course/activity checklists">
+        <div className="card">
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <h2 style={{ margin: 0 }}>Grades &amp; Transcript</h2>
+            <span className="sans" style={{ font: "600 11px/1 var(--sans)", padding: "4px 8px", borderRadius: 999, background: "#eaf4ef", color: "#1a6b52" }}>New · Free</span>
+            <span className="spacer" />
+            <Link href="/dashboard/transcript"><button className="primary">Open grade tracker</button></Link>
+          </div>
+          <p className="muted sans" style={{ fontSize: 14, marginTop: 10 }}>
+            Keep grades for 6th through 12th grade in one place, with GPA and credits calculated as you go.
+            Download an official high school transcript any time for dual enrollment, scholarships, or college.
+          </p>
+        </div>
+
+        <Collapsible title="Tools &amp; references" subtitle="Syllabi, documents, and course/activity checklists">
         <div className="card">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <h2 style={{ margin: 0 }}>Syllabi</h2>
@@ -276,23 +289,10 @@ export default async function Dashboard() {
 
         <div className="card">
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <h2 style={{ margin: 0 }}>Grades &amp; Transcript</h2>
-            <span className="spacer" />
-            <Link href="/dashboard/transcript"><button className="primary">Open grade tracker</button></Link>
-          </div>
-          <p className="muted sans" style={{ fontSize: 14, marginTop: 10 }}>
-            Keep grades for 6th through 12th grade in one place, with GPA and credits calculated as you go.
-            Download an official high school transcript any time for dual enrollment, scholarships, or college.
-          </p>
-        </div>
-
-        <div className="card">
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <h2 style={{ margin: 0 }}>Documents & tools</h2>
             <span className="spacer" />
             <Link href="/dashboard/documents"><button>Document library</button></Link>
             <Link href="/dashboard/devices"><button>Devices & plans</button></Link>
-            <Link href="/dashboard/transcript"><button>Grades & transcript</button></Link>
             <Link href="/dashboard/annotate"><button>Annotate an image</button></Link>
             <Link href="/dashboard/redact"><button>Redact a statement</button></Link>
             <Link href="/dashboard/submit-steps"><button>How to submit on {stateConfig?.platform || "your program's portal"}</button></Link>

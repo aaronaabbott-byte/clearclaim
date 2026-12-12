@@ -13,7 +13,7 @@ export default async function TranscriptPage({ searchParams }) {
   if (!user) redirect("/login");
 
   // select("*") so this works whether or not kids.last_name exists.
-  const { data: kids } = await supabase.from("kids").select("*")
+  const kidsRes = await supabase.from("kids").select("*")
     .order("sort_order", { ascending: true, nullsFirst: false })
     .order("created_at", { ascending: true });
 
@@ -24,8 +24,17 @@ export default async function TranscriptPage({ searchParams }) {
       .order("sort_order", { ascending: true, nullsFirst: false })
       .order("created_at", { ascending: true }),
   ]);
-  // If the migration hasn't been run yet, show a clear notice instead of a crash.
-  const setupNeeded = !!(profRes.error || courseRes.error);
+
+  // Only a missing table means "migration not run yet". Anything else is a
+  // real error: log it and ask the parent to refresh instead of hiding it.
+  const missingTable = (e) => !!e && (e.code === "42P01" || e.code === "PGRST205" || /does not exist|schema cache/i.test(e.message || ""));
+  const errors = [["kids", kidsRes.error], ["transcript_profiles", profRes.error], ["transcript_courses", courseRes.error]].filter(([, e]) => e);
+  const setupNeeded = errors.length > 0 && errors.every(([name, e]) => name !== "kids" && missingTable(e));
+  const loadFailed = errors.length > 0 && !setupNeeded;
+  for (const [name, e] of errors) {
+    if (!missingTable(e) || name === "kids") console.error(`[transcript] failed to load ${name}:`, e);
+  }
+  const kids = kidsRes.data;
 
   return (
     <>
@@ -35,7 +44,14 @@ export default async function TranscriptPage({ searchParams }) {
         <Link href="/dashboard"><button style={{ background: "#ffffff1a", color: "#fff", borderColor: "#ffffff40" }}>← Dashboard</button></Link>
       </header>
       <main>
-        {setupNeeded ? (
+        {loadFailed ? (
+          <div className="card">
+            <h2>Grades &amp; Transcript</h2>
+            <p className="sans" style={{ fontSize: 14, color: "#3c4048" }}>
+              We couldn't load your grades just now. Please refresh the page. If it keeps happening, let us know from the dashboard.
+            </p>
+          </div>
+        ) : setupNeeded ? (
           <div className="card">
             <h2>Grades &amp; Transcript</h2>
             <p className="sans" style={{ fontSize: 14, color: "#3c4048" }}>

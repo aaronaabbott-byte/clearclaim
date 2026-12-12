@@ -74,7 +74,7 @@ create table if not exists transcript_courses (
   letter_grade              text check (letter_grade is null or letter_grade in
                               ('A+','A','A-','B+','B','B-','C+','C','C-','D+','D','D-','F','P','IP')),
   numeric_grade             numeric check (numeric_grade is null or (numeric_grade >= 0 and numeric_grade <= 100)),
-  credits                   numeric not null default 1.0 check (credits >= 0),
+  credits                   numeric not null default 1.0 check (credits > 0 and credits <= 10),
   include_on_hs_transcript  boolean not null default true,  -- app sets false for 6–8 unless the parent marks HS credit
   institution               text,        -- optional: college / provider / exam (CLEP); printed as a footnote
   sort_order                integer,
