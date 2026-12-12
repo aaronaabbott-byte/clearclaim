@@ -122,6 +122,7 @@ export function Bar({ email, settings = true, admin = false, providerView = fals
     // Organize
     items.push({ label: "Documents", href: "/dashboard/documents", group: "Organize" });
     items.push({ label: "Devices & plans", href: "/dashboard/devices", group: "Organize" });
+    items.push({ label: "Grades & transcript", href: "/dashboard/transcript", group: "Organize" });
     items.push({ label: "Students & budget", href: "/dashboard/settings", group: "Organize" });
     // Help
     if (feat.vendorDirectory) items.push({ label: "Find a vendor", href: "/dashboard/vendors", group: "Help" });
