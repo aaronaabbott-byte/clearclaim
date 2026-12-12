@@ -7,6 +7,7 @@ import {
   currentSchoolYear, gradeLabel, gradeFromKid, defaultIncludeOnHs, isOnHsTranscript, isEarlyHsCredit,
   letterForNumeric, normalizeScale, profileDefaults, summarizeTranscript, computeGpa, formatGpa,
   formatCredits, creditsEarned, isInProgress, courseCredits, kidFullName, buildTranscriptPdf, transcriptFileName,
+  TRANSCRIPT_LAYOUTS,
 } from "@/lib/transcript";
 
 const fl = { fontSize: 11.5, marginBottom: 4 };
@@ -17,7 +18,7 @@ function blankCourse(kid, gradeLevel) {
   const g = gradeLevel ?? gradeFromKid(kid);
   return {
     grade_level: g, school_year: currentSchoolYear(), term: "Full Year", subject_area: "English",
-    course_title: "", course_level: "Standard", letter_grade: "", numeric_grade: "", credits: "1.0",
+    course_title: "", course_level: "Standard", letter_grade: "", numeric_grade: "", credits: "1.0", institution: "",
     include_on_hs_transcript: defaultIncludeOnHs(g),
   };
 }
@@ -66,6 +67,9 @@ function CourseForm({ initial, scale, submitLabel, onSubmit, onCancel, busy }) {
           </select></div>
         <div><label style={fl}>Credits</label>
           <input value={c.credits} onChange={e => set("credits", e.target.value.replace(/[^0-9.]/g, ""))} inputMode="decimal" placeholder="1.0" /></div>
+        <div style={{ gridColumn: "1 / -1" }}><label style={fl}>Taken at (optional: college, co-op, or exam like CLEP)</label>
+          <input value={c.institution || ""} onChange={e => set("institution", e.target.value)} placeholder={c.course_level === "Dual Enrollment" ? "e.g. NorthWest Arkansas Community College" : "Leave blank if taught at home"} />
+          <p className="finenote" style={{ marginTop: 3 }}>Shows as a footnote (*) on the transcript.</p></div>
       </div>
       <label className="sans" style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10, fontSize: 13, color: "var(--ink)", fontWeight: 500, cursor: "pointer" }}>
         <input type="checkbox" style={{ width: "auto" }} checked={!!c.include_on_hs_transcript}
@@ -146,6 +150,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
       numeric_grade: Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : null,
       credits: Number(c.credits) || 0,
       include_on_hs_transcript: !!c.include_on_hs_transcript,
+      institution: (c.institution || "").trim() || null,
     };
   }
 
@@ -183,6 +188,10 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
     const row = {
       user_id: userId, kid_id: kidId,
       student_full_name: draft.student_full_name.trim() || null,
+      student_address: (draft.student_address || "").trim() || null,
+      student_phone: (draft.student_phone || "").trim() || null,
+      student_email: (draft.student_email || "").trim() || null,
+      transcript_layout: draft.transcript_layout || "grade",
       date_of_birth: draft.date_of_birth || null,
       graduation_date: draft.graduation_date.trim() || null,
       school_name: draft.school_name.trim() || null,
@@ -291,6 +300,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
             const hsList = g.courses.filter(isOnHsTranscript);
             const hsTotals = computeGpa(hsList, { scale, weighted });
             const t = g.grade >= 9 ? hsTotals : g.totals;
+            const cumThrough = computeGpa(kidCourses.filter(c => isOnHsTranscript(c) && Number(c.grade_level) <= g.grade), { scale, weighted });
             return (
               <div key={g.grade} style={{ marginTop: 18 }}>
                 <div style={{ display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap", borderBottom: "2px solid var(--navy)", paddingBottom: 4, marginBottom: 8 }}>
@@ -298,8 +308,13 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
                   {g.years.length > 0 && <span className="sans muted" style={{ fontSize: 12.5 }}>{g.years.join(", ")}</span>}
                   <span className="spacer" />
                   <span className="sans" style={{ fontSize: 12.5, color: "var(--navy2)" }}>
-                    GPA {formatGpa(t.unweighted)}{weighted ? ` · W ${formatGpa(t.weighted)}` : ""} · {formatCredits(t.creditsEarned)} cr
+                    Year GPA {formatGpa(t.unweighted)}{weighted ? ` (W ${formatGpa(t.weighted)})` : ""} · {formatCredits(t.creditsEarned)} cr
                   </span>
+                  {hsList.length > 0 && (
+                    <span className="sans" style={{ fontSize: 12.5, color: "var(--navy)", fontWeight: 700, flexBasis: "100%", textAlign: "right" }}>
+                      Cumulative GPA {formatGpa(cumThrough.unweighted)}{weighted ? ` (W ${formatGpa(cumThrough.weighted)})` : ""} · {formatCredits(cumThrough.creditsEarned)} cr
+                    </span>
+                  )}
                 </div>
                 {g.courses.map(c => editingId === c.id ? (
                   <div key={c.id} style={{ marginBottom: 10 }}>
@@ -313,7 +328,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
                       {isEarlyHsCredit(c) && <span style={badge("#fbf1dc", "#8a6412")}>HS credit</span>}
                       {g.grade >= 9 && !isOnHsTranscript(c) && <span style={badge("#f1f1f1", "#6b7280")}>Not on transcript</span>}
                       <div className="muted sans" style={{ fontSize: 12.5 }}>
-                        {[c.subject_area, c.course_level !== "Standard" ? c.course_level : null, c.term, c.school_year].filter(Boolean).join(" · ")}
+                        {[c.subject_area, c.course_level !== "Standard" ? c.course_level : null, c.term, c.school_year, c.institution ? `at ${c.institution}` : null].filter(Boolean).join(" · ")}
                       </div>
                     </div>
                     <div className="sans" style={{ textAlign: "right", minWidth: 80 }}>
@@ -351,6 +366,13 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
             <div><label>Date of birth (optional)</label><input type="date" value={draft.date_of_birth || ""} onChange={e => setP("date_of_birth", e.target.value)} /></div>
             <div><label>Graduation date (expected or actual)</label><input value={draft.graduation_date} onChange={e => setP("graduation_date", e.target.value)} placeholder="May 2028" /></div>
           </div>
+          <div className="row" style={{ marginTop: 10 }}>
+            <div style={{ flexBasis: "100%" }}><label>Student address (optional)</label><textarea rows={2} value={draft.student_address} onChange={e => setP("student_address", e.target.value)} placeholder={"123 Main St\nSpringdale, AR 72762"} /></div>
+          </div>
+          <div className="row" style={{ marginTop: 10 }}>
+            <div><label>Student phone (optional)</label><input value={draft.student_phone} onChange={e => setP("student_phone", e.target.value)} /></div>
+            <div><label>Student email (optional)</label><input type="email" value={draft.student_email} onChange={e => setP("student_email", e.target.value)} /></div>
+          </div>
 
           <h3 style={{ fontSize: 16, margin: "18px 0 8px" }}>Homeschool</h3>
           <div className="row">
@@ -364,6 +386,17 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
             <div><label>Phone (optional)</label><input value={draft.school_phone} onChange={e => setP("school_phone", e.target.value)} /></div>
             <div><label>Email (optional)</label><input type="email" value={draft.school_email} onChange={e => setP("school_email", e.target.value)} /></div>
           </div>
+
+          <h3 style={{ fontSize: 16, margin: "18px 0 8px" }}>Transcript layout</h3>
+          <div className="sans" style={{ display: "grid", gap: 6, fontSize: 13.5 }}>
+            {TRANSCRIPT_LAYOUTS.map(l => (
+              <label key={l.id} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, color: "var(--ink)", fontWeight: 500, cursor: "pointer", margin: 0 }}>
+                <input type="radio" name="tlayout" style={{ width: "auto" }} checked={draft.transcript_layout === l.id} onChange={() => setP("transcript_layout", l.id)} />
+                {l.label}
+              </label>
+            ))}
+          </div>
+          <p className="finenote">Both fit most four-year transcripts on one page.</p>
 
           <h3 style={{ fontSize: 16, margin: "18px 0 8px" }}>Grading</h3>
           <label className="sans" style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, color: "var(--ink)", fontWeight: 500, cursor: "pointer" }}>

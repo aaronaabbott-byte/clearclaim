@@ -17,6 +17,9 @@ create table if not exists transcript_profiles (
   user_id               uuid not null references auth.users(id) on delete cascade,
   kid_id                uuid not null references kids(id) on delete cascade,
   student_full_name     text,
+  student_address       text,
+  student_phone         text,
+  student_email         text,
   date_of_birth         text,            -- optional; stored as entered (YYYY-MM-DD from the date picker)
   graduation_date       text,            -- expected or actual, e.g. "May 2028"
   school_name           text,            -- homeschool name, e.g. "Abbott Home Academy"
@@ -27,10 +30,17 @@ create table if not exists transcript_profiles (
   grading_scale         jsonb,           -- [{letter, min, points}]; null = standard 10-point 4.0 scale
   weighted_gpa_enabled  boolean not null default true,  -- +0.5 Honors, +1.0 AP / Dual Enrollment
   test_scores           jsonb not null default '[]'::jsonb,  -- [{test, score, date}] e.g. ACT, SAT, CLT
-  notes                 text,            -- honors, awards, other notes
+  notes                 text,            -- honors, awards, other notes (one per line)
+  transcript_layout     text not null default 'grade',  -- grade | subject
   created_at            timestamptz not null default now(),
   updated_at            timestamptz not null default now()
 );
+
+-- Columns added after the first draft of this file (keeps re-runs safe).
+alter table transcript_profiles add column if not exists student_address text;
+alter table transcript_profiles add column if not exists student_phone text;
+alter table transcript_profiles add column if not exists student_email text;
+alter table transcript_profiles add column if not exists transcript_layout text not null default 'grade';
 
 -- One profile per student (the app upserts on kid_id).
 create unique index if not exists transcript_profiles_kid_id_key on transcript_profiles(kid_id);
@@ -66,9 +76,12 @@ create table if not exists transcript_courses (
   numeric_grade             numeric check (numeric_grade is null or (numeric_grade >= 0 and numeric_grade <= 100)),
   credits                   numeric not null default 1.0 check (credits >= 0),
   include_on_hs_transcript  boolean not null default true,  -- app sets false for 6–8 unless the parent marks HS credit
+  institution               text,        -- optional: college / provider / exam (CLEP); printed as a footnote
   sort_order                integer,
   created_at                timestamptz not null default now()
 );
+
+alter table transcript_courses add column if not exists institution text;
 
 create index if not exists transcript_courses_kid_idx on transcript_courses(kid_id, grade_level, sort_order);
 create index if not exists transcript_courses_user_id_idx on transcript_courses(user_id);
