@@ -1,36 +1,76 @@
 "use client";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
 import {
-  GRADE_LEVELS, TERMS, SUBJECT_AREAS, COURSE_LEVELS, LETTER_GRADES, SCALE_PRESETS,
-  currentSchoolYear, gradeLabel, gradeFromKid, defaultIncludeOnHs, isOnHsTranscript, isEarlyHsCredit,
+  GRADE_LEVELS, TERMS, SUBJECT_AREAS, COURSE_LEVELS, LETTER_GRADES, SCALE_PRESETS, COMMON_COURSES,
+  gradeLabel, gradeFromKid, defaultIncludeOnHs, isOnHsTranscript, isEarlyHsCredit,
   letterForNumeric, normalizeScale, profileDefaults, summarizeTranscript, computeGpa, formatGpa,
   formatCredits, creditsEarned, isInProgress, courseCredits, kidFullName, buildTranscriptPdf, transcriptFileName,
-  TRANSCRIPT_LAYOUTS,
+  TRANSCRIPT_LAYOUTS, suggestSubject, suggestedCredits, suggestedCourses, schoolYearForGrade, creditsBySubject,
 } from "@/lib/transcript";
 
 const fl = { fontSize: 11.5, marginBottom: 4 };
 const small = { padding: "4px 10px", fontSize: 12.5 };
 const badge = (bg, fg) => ({ display: "inline-block", font: "600 11px/1 var(--sans)", padding: "4px 8px", borderRadius: 999, background: bg, color: fg, whiteSpace: "nowrap" });
+const ALL_COURSE_NAMES = [...new Set(Object.values(COMMON_COURSES).flat())].sort();
+const gradeOptionLabel = (g) => g === "IP" ? "In progress (no grade yet)" : g === "P" ? "P (Pass)" : g;
 
-function blankCourse(kid, gradeLevel) {
-  const g = gradeLevel ?? gradeFromKid(kid);
+// Segmented button group: big, thumb-friendly choices instead of a dropdown.
+function Choice({ options, value, onChange, label }) {
+  return (
+    <div role="radiogroup" aria-label={label} style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+      {options.map(o => {
+        const v = typeof o === "object" ? o.value : o;
+        const text = typeof o === "object" ? o.label : o;
+        const on = String(value) === String(v);
+        return (
+          <button key={String(v)} type="button" role="radio" aria-checked={on} onClick={() => onChange(v)}
+            className="sans" style={{ padding: "7px 12px", fontSize: 13.5, borderRadius: 999,
+              background: on ? "var(--navy2)" : "#fff", color: on ? "#fff" : "var(--navy)", borderColor: on ? "var(--navy2)" : "#cfd6e0" }}>
+            {text}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function blankCourse(gradeLevel, schoolYear) {
   return {
-    grade_level: g, school_year: currentSchoolYear(), term: "Full Year", subject_area: "English",
-    course_title: "", course_level: "Standard", letter_grade: "", numeric_grade: "", credits: "1.0", institution: "",
-    include_on_hs_transcript: defaultIncludeOnHs(g),
+    grade_level: gradeLevel, school_year: schoolYear, term: "Full Year", subject_area: "",
+    course_title: "", course_level: "Standard", letter_grade: "IP", numeric_grade: "", credits: "1",
+    include_on_hs_transcript: defaultIncludeOnHs(gradeLevel), institution: "",
   };
 }
 
-// Add / edit form for one course.
-function CourseForm({ initial, scale, submitLabel, onSubmit, onCancel, busy }) {
+// Add / edit form for one course. In "add" mode it stays open after saving so
+// a parent can enter a whole year in a row; the grade level and school year
+// carry over and focus jumps back to the course name.
+function CourseForm({ initial, scale, mode = "add", onSubmit, onCancel, busy, existing = [] }) {
   const [c, setC] = useState(initial);
-  const [includeTouched, setIncludeTouched] = useState(!!initial.id);
-  const [letterTouched, setLetterTouched] = useState(!!initial.letter_grade);
+  const [subjectTouched, setSubjectTouched] = useState(!!initial.subject_area);
+  const [creditsTouched, setCreditsTouched] = useState(mode === "edit");
+  const [includeTouched, setIncludeTouched] = useState(mode === "edit");
+  const [letterTouched, setLetterTouched] = useState(mode === "edit");
+  const [more, setMore] = useState(mode === "edit" && !!(initial.numeric_grade !== "" && initial.numeric_grade != null || initial.institution || initial.term !== "Full Year"));
+  const [problem, setProblem] = useState("");
+  const [saved, setSaved] = useState("");
+  const titleRef = useRef(null);
   const set = (k, v) => setC(prev => ({ ...prev, [k]: v }));
+  const middle = Number(c.grade_level) < 9;
+  const otherCredits = !["1", "0.5"].includes(String(Number(c.credits) || c.credits));
 
-  function setGrade(v) {
+  function setTitle(v) {
+    setC(prev => {
+      const next = { ...prev, course_title: v };
+      if (!subjectTouched) next.subject_area = suggestSubject(v) || prev.subject_area;
+      if (!creditsTouched) next.credits = String(suggestedCredits(v));
+      return next;
+    });
+    setProblem("");
+  }
+  function setGradeLevel(v) {
     const g = Number(v);
     setC(prev => ({ ...prev, grade_level: g, include_on_hs_transcript: includeTouched ? prev.include_on_hs_transcript : defaultIncludeOnHs(g) }));
   }
@@ -38,48 +78,122 @@ function CourseForm({ initial, scale, submitLabel, onSubmit, onCancel, busy }) {
     const clean = v.replace(/[^0-9.]/g, "");
     setC(prev => ({ ...prev, numeric_grade: clean, letter_grade: letterTouched || clean === "" ? prev.letter_grade : letterForNumeric(clean, scale) }));
   }
-  const canSave = c.course_title.trim() && Number(c.credits) >= 0 && !busy;
+
+  async function submit(e) {
+    e.preventDefault();
+    if (!c.course_title.trim()) { setProblem("Enter a course name."); titleRef.current?.focus(); return; }
+    if (!(Number(c.credits) >= 0) || String(c.credits).trim() === "") { setProblem("Enter the credits (usually 1 for a full year, 0.5 for a semester)."); return; }
+    const ok = await onSubmit({ ...c, subject_area: c.subject_area || "Electives" });
+    if (ok && mode === "add") {
+      setSaved(`Added ${c.course_title.trim()}. Add the next one, or tap Done.`);
+      setC(prev => ({ ...blankCourse(prev.grade_level, prev.school_year), include_on_hs_transcript: prev.include_on_hs_transcript }));
+      setSubjectTouched(false); setCreditsTouched(false); setLetterTouched(false);
+      setTimeout(() => titleRef.current?.focus(), 0);
+    }
+  }
+
+  const sugg = mode === "add" ? suggestedCourses(Number(c.grade_level), existing).slice(0, 6) : [];
 
   return (
-    <form onSubmit={e => { e.preventDefault(); if (canSave) onSubmit(c); }}
-      style={{ border: "1px solid var(--line)", borderRadius: 10, padding: "12px 14px", background: "#fcfcfb" }}>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
-        <div style={{ gridColumn: "1 / -1" }}><label style={fl}>Course title</label>
-          <input value={c.course_title} onChange={e => set("course_title", e.target.value)} placeholder="e.g. Algebra I, English II, Biology with Lab" autoFocus={!initial.id} /></div>
+    <form onSubmit={submit} style={{ border: "1px solid #cfd6e0", borderRadius: 10, padding: "14px 16px", background: "#f9fbfd" }}>
+      {saved && <p className="sans" style={{ fontSize: 13, color: "var(--teal)", margin: "0 0 10px" }}>✓ {saved}</p>}
+      {sugg.length > 0 && (
+        <div style={{ marginBottom: 10 }}>
+          <div className="sans muted" style={{ fontSize: 12, marginBottom: 5 }}>Common {gradeLabel(c.grade_level).toLowerCase()} courses, tap to fill in:</div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+            {sugg.map(t => (
+              <button key={t} type="button" className="sans" onClick={() => { setTitle(t); titleRef.current?.focus(); }}
+                style={{ padding: "4px 10px", fontSize: 12.5, borderRadius: 999, borderColor: "#cfd6e0", color: "var(--navy2)" }}>+ {t}</button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div><label style={fl}>Course name</label>
+        <input ref={titleRef} value={c.course_title} onChange={e => setTitle(e.target.value)} list="cc-course-names"
+          placeholder="e.g. Algebra I" autoFocus={mode === "add"} autoComplete="off" enterKeyHint="done"
+          style={problem && !c.course_title.trim() ? { borderColor: "var(--red)" } : undefined} />
+        <datalist id="cc-course-names">{ALL_COURSE_NAMES.map(n => <option key={n} value={n} />)}</datalist>
+      </div>
+
+      <div style={{ marginTop: 12 }}><label style={fl}>Final grade</label>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <select value={c.letter_grade || "IP"} onChange={e => { setLetterTouched(true); set("letter_grade", e.target.value); }} style={{ maxWidth: 230 }} aria-label="Final grade">
+            {["IP", ...LETTER_GRADES.filter(g => g !== "IP")].map(g => <option key={g} value={g}>{gradeOptionLabel(g)}</option>)}
+          </select>
+          <span className="sans muted" style={{ fontSize: 12.5 }}>or score</span>
+          <input value={c.numeric_grade ?? ""} onChange={e => setNumeric(e.target.value)} inputMode="decimal" placeholder="0–100" aria-label="Score out of 100" style={{ width: 84 }} />
+        </div>
+        <p className="finenote" style={{ marginTop: 4 }}>Still taking it? Leave it as In progress and come back when the course ends. Typing a score picks the letter for you.</p>
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12, marginTop: 10 }}>
+        <div><label style={fl}>Credits</label>
+          <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+            <Choice label="Credits" value={otherCredits ? "other" : String(Number(c.credits))}
+              options={[{ value: "1", label: "1 (full year)" }, { value: "0.5", label: "½ (semester)" }, { value: "other", label: "Other" }]}
+              onChange={v => { setCreditsTouched(true); set("credits", v === "other" ? "" : v); }} />
+            {otherCredits && <input value={c.credits} onChange={e => { setCreditsTouched(true); set("credits", e.target.value.replace(/[^0-9.]/g, "")); }}
+              inputMode="decimal" placeholder="e.g. 0.25" aria-label="Credits" style={{ width: 80 }} autoFocus />}
+          </div>
+        </div>
+        <div><label style={fl}>Level</label>
+          <Choice label="Course level" value={c.course_level} onChange={v => set("course_level", v)}
+            options={[{ value: "Standard", label: "Standard" }, { value: "Honors", label: "Honors" }, { value: "AP", label: "AP" }, { value: "Dual Enrollment", label: "Dual credit" }]} />
+        </div>
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 10, marginTop: 12 }}>
+        <div><label style={fl}>Subject {!subjectTouched && c.subject_area ? <span style={{ fontWeight: 400 }}>(filled in for you)</span> : null}</label>
+          <select value={c.subject_area || ""} onChange={e => { setSubjectTouched(true); set("subject_area", e.target.value); }}>
+            <option value="">Choose…</option>
+            {SUBJECT_AREAS.map(x => <option key={x}>{x}</option>)}
+          </select></div>
         <div><label style={fl}>Grade level</label>
-          <select value={c.grade_level} onChange={e => setGrade(e.target.value)}>
+          <select value={c.grade_level} onChange={e => setGradeLevel(e.target.value)}>
             {GRADE_LEVELS.map(g => <option key={g} value={g}>{gradeLabel(g)}</option>)}
           </select></div>
-        <div><label style={fl}>School year</label>
-          <input value={c.school_year || ""} onChange={e => set("school_year", e.target.value)} placeholder="2026–2027" /></div>
-        <div><label style={fl}>Term</label>
-          <select value={c.term} onChange={e => set("term", e.target.value)}>{TERMS.map(t => <option key={t}>{t}</option>)}</select></div>
-        <div><label style={fl}>Subject area</label>
-          <select value={c.subject_area || ""} onChange={e => set("subject_area", e.target.value)}>{SUBJECT_AREAS.map(s => <option key={s}>{s}</option>)}</select></div>
-        <div><label style={fl}>Level</label>
-          <select value={c.course_level} onChange={e => set("course_level", e.target.value)}>{COURSE_LEVELS.map(s => <option key={s}>{s}</option>)}</select></div>
-        <div><label style={fl}>Score (optional, 0–100)</label>
-          <input value={c.numeric_grade ?? ""} onChange={e => setNumeric(e.target.value)} inputMode="decimal" placeholder="e.g. 94" /></div>
-        <div><label style={fl}>Letter grade</label>
-          <select value={c.letter_grade || ""} onChange={e => { setLetterTouched(true); set("letter_grade", e.target.value); }}>
-            <option value="">Choose…</option>
-            {LETTER_GRADES.map(g => <option key={g} value={g}>{g === "P" ? "P (Pass)" : g === "IP" ? "IP (In Progress)" : g}</option>)}
-          </select></div>
-        <div><label style={fl}>Credits</label>
-          <input value={c.credits} onChange={e => set("credits", e.target.value.replace(/[^0-9.]/g, ""))} inputMode="decimal" placeholder="1.0" /></div>
-        <div style={{ gridColumn: "1 / -1" }}><label style={fl}>Taken at (optional: college, co-op, or exam like CLEP)</label>
-          <input value={c.institution || ""} onChange={e => set("institution", e.target.value)} placeholder={c.course_level === "Dual Enrollment" ? "e.g. NorthWest Arkansas Community College" : "Leave blank if taught at home"} />
-          <p className="finenote" style={{ marginTop: 3 }}>Shows as a footnote (*) on the transcript.</p></div>
       </div>
-      <label className="sans" style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10, fontSize: 13, color: "var(--ink)", fontWeight: 500, cursor: "pointer" }}>
-        <input type="checkbox" style={{ width: "auto" }} checked={!!c.include_on_hs_transcript}
-          onChange={e => { setIncludeTouched(true); set("include_on_hs_transcript", e.target.checked); }} />
-        Counts for high school credit (shows on the official transcript)
-      </label>
-      {c.grade_level < 9 && <p className="finenote" style={{ marginTop: 2 }}>Check this for a middle school course taken for high school credit, like 8th-grade Algebra I.</p>}
-      <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-        <button type="submit" className="primary" disabled={!canSave}>{busy ? "Saving…" : submitLabel}</button>
-        {onCancel && <button type="button" onClick={onCancel}>Cancel</button>}
+
+      {c.course_level === "Dual Enrollment" && !more && (
+        <div style={{ marginTop: 10 }}><label style={fl}>College (prints as a footnote)</label>
+          <input value={c.institution || ""} onChange={e => set("institution", e.target.value)} placeholder="e.g. NorthWest Arkansas Community College" /></div>
+      )}
+
+      {middle && (
+        <label className="sans" style={{ display: "flex", alignItems: "flex-start", gap: 8, marginTop: 12, fontSize: 13.5, color: "var(--ink)", fontWeight: 500, cursor: "pointer" }}>
+          <input type="checkbox" style={{ width: "auto", marginTop: 3 }} checked={!!c.include_on_hs_transcript}
+            onChange={e => { setIncludeTouched(true); set("include_on_hs_transcript", e.target.checked); }} />
+          <span>Count this for high school credit <span className="muted" style={{ fontWeight: 400 }}>(for high-school-level work like 8th-grade Algebra I; it will show on the official transcript)</span></span>
+        </label>
+      )}
+
+      <button type="button" className="sans" onClick={() => setMore(m => !m)}
+        style={{ marginTop: 10, padding: 0, border: "none", background: "none", color: "var(--navy2)", fontSize: 13, fontWeight: 600 }}>
+        {more ? "▾ Fewer details" : "▸ More details (term, school year, where it was taken)"}
+      </button>
+      {more && (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 10, marginTop: 8 }}>
+          <div><label style={fl}>Term</label>
+            <select value={c.term} onChange={e => set("term", e.target.value)}>{TERMS.map(t => <option key={t}>{t}</option>)}</select></div>
+          <div><label style={fl}>School year</label>
+            <input value={c.school_year || ""} onChange={e => set("school_year", e.target.value)} placeholder="2026–2027" /></div>
+          <div style={{ gridColumn: "1 / -1" }}><label style={fl}>Taken at (college, co-op, online school, or an exam like CLEP)</label>
+            <input value={c.institution || ""} onChange={e => set("institution", e.target.value)} placeholder="Leave blank if taught at home" /></div>
+          {!middle && (
+            <label className="sans" style={{ gridColumn: "1 / -1", display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "var(--ink)", fontWeight: 500, cursor: "pointer" }}>
+              <input type="checkbox" style={{ width: "auto" }} checked={!!c.include_on_hs_transcript}
+                onChange={e => { setIncludeTouched(true); set("include_on_hs_transcript", e.target.checked); }} />
+              Show on the official transcript
+            </label>
+          )}
+        </div>
+      )}
+
+      {problem && <p className="sans" role="alert" style={{ fontSize: 13, color: "var(--red)", margin: "10px 0 0" }}>{problem}</p>}
+      <div style={{ display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
+        <button type="submit" className="primary" disabled={busy}>{busy ? "Saving…" : mode === "add" ? "Add course" : "Save changes"}</button>
+        <button type="button" onClick={onCancel}>{mode === "add" ? (saved ? "Done" : "Cancel") : "Cancel"}</button>
       </div>
     </form>
   );
@@ -104,7 +218,8 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
   const kid = kids.find(k => k.id === kidId);
   const [draft, setDraft] = useState(() => profileDefaults(kid, profiles[kidId]));
   const [dirty, setDirty] = useState(false);
-  const [adding, setAdding] = useState(false);
+  const [addingGrade, setAddingGrade] = useState(null);
+  const [showMiddle, setShowMiddle] = useState(() => courses.some(c => c.kid_id === kidId && Number(c.grade_level) < 9) || gradeFromKid(kid, 9) < 9);
   const [editingId, setEditingId] = useState(null);
   const [busy, setBusy] = useState(false);
   const [pdfBusy, setPdfBusy] = useState("");
@@ -116,6 +231,7 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
   const kidCourses = useMemo(() => courses.filter(c => c.kid_id === kidId), [courses, kidId]);
   const summary = useMemo(() => summarizeTranscript(kidCourses, { scale, weighted, mode: "record" }), [kidCourses, scale, weighted]);
   const cum = summary.cumulative;
+  const bySubject = useMemo(() => creditsBySubject(kidCourses), [kidCourses]);
 
   if (kids.length === 0) {
     return (
@@ -133,7 +249,8 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
     if (dirty && !window.confirm("You have unsaved transcript details for this student. Switch anyway?")) return;
     const k = kids.find(x => x.id === id);
     setKidId(id); setDraft(profileDefaults(k, profiles[id])); setDirty(false);
-    setAdding(false); setEditingId(null); setMsg(""); setErr("");
+    setAddingGrade(null); setEditingId(null); setMsg(""); setErr("");
+    setShowMiddle(courses.some(c => c.kid_id === id && Number(c.grade_level) < 9) || gradeFromKid(k, 9) < 9);
   }
   const setP = (k, v) => { setDraft(prev => ({ ...prev, [k]: v })); setDirty(true); };
 
@@ -160,19 +277,29 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
     const { data, error } = await supabase.from("transcript_courses")
       .insert({ ...toRow(c), user_id: userId, kid_id: kidId, sort_order: maxSort + 1 }).select().single();
     setBusy(false);
-    if (error) { setErr("Couldn't save that course. Please try again."); return; }
+    if (error) { setErr("Couldn't save that course. Please try again."); return false; }
     setCourses(prev => [...prev, data]);
-    setAdding(false);
-    setMsg(`Added ${data.course_title}.`);
+    if (Number(data.grade_level) !== addingGrade) setAddingGrade(Number(data.grade_level));
+    return true;
+  }
+
+  // One-tap grade entry right on the course row (e.g. end of the year).
+  async function quickGrade(c, letter) {
+    setErr("");
+    const prevCourses = courses;
+    setCourses(prev => prev.map(x => x.id === c.id ? { ...x, letter_grade: letter } : x));
+    const { error } = await supabase.from("transcript_courses").update({ letter_grade: letter }).eq("id", c.id);
+    if (error) { setCourses(prevCourses); setErr("Couldn't save that grade. Please try again."); }
   }
 
   async function updateCourse(id, c) {
     setBusy(true); setErr(""); setMsg("");
     const { data, error } = await supabase.from("transcript_courses").update(toRow(c)).eq("id", id).select().single();
     setBusy(false);
-    if (error) { setErr("Couldn't save your changes. Please try again."); return; }
+    if (error) { setErr("Couldn't save your changes. Please try again."); return false; }
     setCourses(prev => prev.map(x => x.id === id ? data : x));
     setEditingId(null);
+    return true;
   }
 
   async function deleteCourse(c) {
@@ -254,6 +381,12 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
             sub={cum.creditsInProgress > 0 ? `${formatCredits(cum.creditsInProgress)} in progress` : `${summary.hsCourseCount} course${summary.hsCourseCount === 1 ? "" : "s"}`} />
         </div>
 
+        {bySubject.length > 0 && (
+          <p className="finenote" style={{ marginTop: 8 }}>
+            <b>Credits by subject:</b> {bySubject.map(x => `${x.subject} ${formatCredits(x.credits).replace(/0$/, "")}`).join("  ·  ")}
+          </p>
+        )}
+
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 14 }}>
           <button className="primary" onClick={() => download("transcript")} disabled={!!pdfBusy}>
             {pdfBusy === "transcript" ? "Building…" : "⬇ Download Official Transcript PDF"}
@@ -277,79 +410,99 @@ export default function TranscriptBuilder({ kids = [], userId, initialProfiles =
       {tab === "courses" && (
         <div className="card">
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <h2 style={{ margin: 0 }}>Courses</h2>
+            <h2 style={{ margin: 0 }}>Courses &amp; grades</h2>
             <span className="spacer" />
-            {!adding && <button className="primary" onClick={() => { setAdding(true); setEditingId(null); }}>+ Add course</button>}
+            <label className="sans" style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, color: "var(--ink)", fontWeight: 500, margin: 0, cursor: "pointer" }}>
+              <input type="checkbox" style={{ width: "auto" }} checked={showMiddle} onChange={e => setShowMiddle(e.target.checked)} />
+              Show middle school (6th–8th)
+            </label>
           </div>
 
-          {adding && (
-            <div style={{ marginTop: 12 }}>
-              <CourseForm key={`add-${kidId}`} initial={blankCourse(kid)} scale={scale} submitLabel="Add course" busy={busy}
-                onSubmit={addCourse} onCancel={() => setAdding(false)} />
+          {kidCourses.length === 0 && (
+            <div className="sans" style={{ marginTop: 12, padding: "12px 14px", background: "#f7f9fc", border: "1px solid var(--line)", borderRadius: 10, fontSize: 13.5 }}>
+              <b style={{ color: "var(--navy)" }}>Getting started</b>
+              <ol style={{ margin: "6px 0 0", paddingLeft: 20, lineHeight: 1.6 }}>
+                <li>Tap <b>+ Add course</b> under a grade. Common courses are one tap away.</li>
+                <li>Not finished yet? Leave the grade as <b>In progress</b> and fill it in later.</li>
+                <li>Download the transcript any time. GPA and credits update as you go.</li>
+              </ol>
             </div>
           )}
 
-          {summary.groups.length === 0 && !adding && (
-            <p className="muted sans" style={{ fontSize: 14, marginTop: 10 }}>
-              No courses yet. Add each course with its grade and credits. 9th–12th grade courses go on the transcript
-              automatically; middle school courses can be marked for high school credit.
-            </p>
-          )}
-
-          {summary.groups.map(g => {
-            const hsList = g.courses.filter(isOnHsTranscript);
-            const hsTotals = computeGpa(hsList, { scale, weighted });
-            const t = g.grade >= 9 ? hsTotals : g.totals;
-            const cumThrough = computeGpa(kidCourses.filter(c => isOnHsTranscript(c) && Number(c.grade_level) <= g.grade), { scale, weighted });
+          {GRADE_LEVELS.filter(g => g >= 9 || showMiddle).map(g => {
+            const list = kidCourses.filter(c => Number(c.grade_level) === g)
+              .sort((a, b) => ((a.sort_order ?? 1e9) - (b.sort_order ?? 1e9)) || String(a.created_at || "").localeCompare(String(b.created_at || "")));
+            const hsList = list.filter(isOnHsTranscript);
+            const t = computeGpa(g >= 9 ? hsList : list, { scale, weighted });
+            const cumThrough = computeGpa(kidCourses.filter(c => isOnHsTranscript(c) && Number(c.grade_level) <= g), { scale, weighted });
+            const years = [...new Set(list.map(c => c.school_year).filter(Boolean))];
+            const yearLabel = years.length ? years.join(", ") : schoolYearForGrade(kid?.grade, g);
+            const ipCount = list.filter(isInProgress).length;
             return (
-              <div key={g.grade} style={{ marginTop: 18 }}>
+              <section key={g} style={{ marginTop: 20 }} aria-label={gradeLabel(g)}>
                 <div style={{ display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap", borderBottom: "2px solid var(--navy)", paddingBottom: 4, marginBottom: 8 }}>
-                  <h3 style={{ margin: 0, fontSize: 18 }}>{g.label}</h3>
-                  {g.years.length > 0 && <span className="sans muted" style={{ fontSize: 12.5 }}>{g.years.join(", ")}</span>}
+                  <h3 style={{ margin: 0, fontSize: 18 }}>{gradeLabel(g)}</h3>
+                  <span className="sans muted" style={{ fontSize: 12.5 }}>{yearLabel}</span>
                   <span className="spacer" />
-                  <span className="sans" style={{ fontSize: 12.5, color: "var(--navy2)" }}>
-                    Year GPA {formatGpa(t.unweighted)}{weighted ? ` (W ${formatGpa(t.weighted)})` : ""} · {formatCredits(t.creditsEarned)} cr
-                  </span>
+                  {list.length > 0 && (
+                    <span className="sans" style={{ fontSize: 12.5, color: "var(--navy2)" }}>
+                      {g < 9 ? "GPA" : "Year GPA"} {formatGpa(t.unweighted)}{weighted ? ` (W ${formatGpa(t.weighted)})` : ""} · {formatCredits(t.creditsEarned)} cr
+                    </span>
+                  )}
                   {hsList.length > 0 && (
                     <span className="sans" style={{ fontSize: 12.5, color: "var(--navy)", fontWeight: 700, flexBasis: "100%", textAlign: "right" }}>
                       Cumulative GPA {formatGpa(cumThrough.unweighted)}{weighted ? ` (W ${formatGpa(cumThrough.weighted)})` : ""} · {formatCredits(cumThrough.creditsEarned)} cr
                     </span>
                   )}
                 </div>
-                {g.courses.map(c => editingId === c.id ? (
+                {ipCount > 0 && <p className="finenote" style={{ margin: "0 0 8px" }}>{ipCount} course{ipCount === 1 ? "" : "s"} in progress. Pick the final grade on the right when the course ends.</p>}
+
+                {list.map(c => editingId === c.id ? (
                   <div key={c.id} style={{ marginBottom: 10 }}>
-                    <CourseForm key={`edit-${c.id}`} initial={{ ...c, numeric_grade: c.numeric_grade ?? "", credits: String(c.credits ?? "") }} scale={scale}
-                      submitLabel="Save changes" busy={busy} onSubmit={v => updateCourse(c.id, v)} onCancel={() => setEditingId(null)} />
+                    <CourseForm key={`edit-${c.id}`} mode="edit" scale={scale} busy={busy}
+                      initial={{ ...c, numeric_grade: c.numeric_grade ?? "", credits: String(c.credits ?? ""), letter_grade: c.letter_grade || "IP", institution: c.institution || "", subject_area: c.subject_area || "" }}
+                      onSubmit={v => updateCourse(c.id, v)} onCancel={() => setEditingId(null)} />
                   </div>
                 ) : (
-                  <div key={c.id} className="kid" style={{ padding: "10px 14px", marginBottom: 8, flexWrap: "wrap" }}>
-                    <div style={{ flex: 1, minWidth: 180 }}>
-                      <b>{c.course_title}</b>{" "}
+                  <div key={c.id} className="kid" style={{ padding: "10px 12px", marginBottom: 8, flexWrap: "wrap", gap: 10 }}>
+                    <button type="button" onClick={() => { setEditingId(c.id); setAddingGrade(null); }} aria-label={`Edit ${c.course_title}`}
+                      style={{ flex: 1, minWidth: 170, textAlign: "left", border: "none", background: "none", padding: 0, fontWeight: 400, color: "inherit" }}>
+                      <b style={{ fontFamily: "var(--serif)", fontSize: 16.5 }}>{c.course_title}</b>{" "}
                       {isEarlyHsCredit(c) && <span style={badge("#fbf1dc", "#8a6412")}>HS credit</span>}
-                      {g.grade >= 9 && !isOnHsTranscript(c) && <span style={badge("#f1f1f1", "#6b7280")}>Not on transcript</span>}
+                      {g >= 9 && !isOnHsTranscript(c) && <span style={badge("#f1f1f1", "#6b7280")}>Not on transcript</span>}
                       <div className="muted sans" style={{ fontSize: 12.5 }}>
-                        {[c.subject_area, c.course_level !== "Standard" ? c.course_level : null, c.term, c.school_year, c.institution ? `at ${c.institution}` : null].filter(Boolean).join(" · ")}
+                        {[c.subject_area, c.course_level !== "Standard" ? (c.course_level === "Dual Enrollment" ? "Dual credit" : c.course_level) : null,
+                          c.term !== "Full Year" ? c.term : null, c.institution ? `at ${c.institution}` : null,
+                          isInProgress(c) ? `${formatCredits(courseCredits(c))} cr when complete` : `${formatCredits(creditsEarned(c))} cr`].filter(Boolean).join(" · ")}
                       </div>
-                    </div>
-                    <div className="sans" style={{ textAlign: "right", minWidth: 80 }}>
-                      <div style={{ fontWeight: 700, fontSize: 16, color: "var(--navy)" }}>
-                        {c.letter_grade || "No grade"}{c.numeric_grade !== null && c.numeric_grade !== undefined && c.numeric_grade !== "" ? <span className="muted" style={{ fontWeight: 400, fontSize: 12.5 }}> ({Math.round(c.numeric_grade)})</span> : null}
-                      </div>
-                      <div className="muted" style={{ fontSize: 12 }}>
-                        {isInProgress(c) ? `${formatCredits(courseCredits(c))} cr in progress` : `${formatCredits(creditsEarned(c))} cr`}
-                      </div>
-                    </div>
+                    </button>
+                    <select value={c.letter_grade || "IP"} onChange={e => quickGrade(c, e.target.value)} aria-label={`Grade for ${c.course_title}`}
+                      className="sans" style={{ width: "auto", minWidth: 92, padding: "7px 8px", fontWeight: 700, fontSize: 15,
+                        color: isInProgress(c) ? "var(--gold)" : "var(--navy)", borderColor: isInProgress(c) ? "#e8d3a8" : "#ddd6c8" }}>
+                      {["IP", ...LETTER_GRADES.filter(x => x !== "IP")].map(x => <option key={x} value={x}>{x === "IP" ? "In progress" : x}</option>)}
+                    </select>
                     <div style={{ display: "flex", gap: 6 }}>
-                      <button type="button" className="sans" style={small} onClick={() => { setEditingId(c.id); setAdding(false); }}>Edit</button>
-                      <button type="button" className="sans" style={{ ...small, color: "var(--red)", borderColor: "#e3b7b3" }} onClick={() => deleteCourse(c)}>Delete</button>
+                      <button type="button" className="sans" style={small} onClick={() => { setEditingId(c.id); setAddingGrade(null); }}>Edit</button>
+                      <button type="button" className="sans" style={{ ...small, color: "var(--red)", borderColor: "#e3b7b3" }} onClick={() => deleteCourse(c)} aria-label={`Delete ${c.course_title}`}>Delete</button>
                     </div>
                   </div>
                 ))}
-              </div>
+
+                {addingGrade === g ? (
+                  <CourseForm key={`add-${kidId}-${g}`} mode="add" scale={scale} busy={busy} existing={list}
+                    initial={blankCourse(g, schoolYearForGrade(kid?.grade, g))}
+                    onSubmit={addCourse} onCancel={() => setAddingGrade(null)} />
+                ) : (
+                  <button type="button" className="sans" onClick={() => { setAddingGrade(g); setEditingId(null); }}
+                    style={{ width: "100%", padding: "10px 12px", border: "1.5px dashed #b9c4d3", background: "#fbfcfe", color: "var(--navy2)", fontSize: 14 }}>
+                    + Add {gradeLabel(g).toLowerCase()} course
+                  </button>
+                )}
+              </section>
             );
           })}
-          <p className="finenote" style={{ marginTop: 14 }}>
-            P (Pass) earns credit but isn't counted in GPA. IP (In Progress) earns credit once you enter the final grade.
+          <p className="finenote" style={{ marginTop: 16 }}>
+            P (Pass) earns credit but isn't counted in GPA. In-progress courses count once you pick the final grade.
             An F counts in GPA and earns no credit.
           </p>
         </div>
