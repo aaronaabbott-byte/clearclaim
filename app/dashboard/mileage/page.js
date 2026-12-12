@@ -12,7 +12,9 @@ export default async function MileagePage() {
   if (!user) redirect("/login");
   const { data: prof } = await supabase.from("profiles").select("state").eq("user_id", user.id).single();
   const cfg = getStateConfig(prof?.state);
-  const { data: kids } = await supabase.from("kids").select("id,first_name,last_name,funding_tier")
+  // select("*"): production has no kids.last_name column, and naming a missing
+  // column makes the whole query fail (empty student list).
+  const { data: kids } = await supabase.from("kids").select("*")
     .order("sort_order", { ascending: true, nullsFirst: false })
     .order("created_at", { ascending: true });
   // Existing claims feed the per-student travel-cap bar.
