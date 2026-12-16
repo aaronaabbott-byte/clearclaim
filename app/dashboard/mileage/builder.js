@@ -286,7 +286,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
       const sup = await buildFiles();
       logEvent("pdf");
       setMsg("Downloaded your files." + sup);
-    } catch { setErr("Couldn't build the PDF — try the JPEG option below."); }
+    } catch (e) { setErr(e?.message || "Couldn't build the PDF. Try again."); }
     setBusy(false);
   }
 
@@ -301,7 +301,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
       document.body.appendChild(a); a.click(); a.remove();
       logEvent("jpeg");
       setMsg("Downloaded the summary page as a JPEG. Upload it as the receipt in place of the summary PDF.");
-    } catch { setErr("Couldn't build the image — try again."); }
+    } catch (e) { setErr(e?.message || "Couldn't build the image. Try again."); }
   }
 
   async function downloadJpeg() {
