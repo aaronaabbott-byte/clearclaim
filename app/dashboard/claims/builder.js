@@ -124,8 +124,14 @@ export default function ClaimBuilder({
   const techCat = isTechCategory(category) && features.techCap;
   const base_price = techCat && Number(basePrice) > 0 ? Number(basePrice) : null;
   const line_items = cleanOrders(lineOrders);
+  // Count files of each kind across new uploads, files already saved on the
+  // claim (when editing), and vault picks, so an edited claim whose receipt is
+  // already attached isn't flagged "No receipt attached".
+  const keptKinds = editing ? keptFiles.map(f => f?.kind) : [];
+  const vaultKinds = vaultPicks.map(id => documents.find(x => x.id === id)).filter(d => d?.path).map(d => d.label || d.kind);
+  const countKind = (kind) => [...keptKinds, ...vaultKinds].filter(k => k === kind).length;
   const claimBase = { vendor, pathway, amount, base_price, date, category, items, purpose, reasoning, line_items,
-    receipt_count: receipts.length, payment_count: payments.length };
+    receipt_count: receipts.length + countKind("Receipt"), payment_count: payments.length + countKind("Bank charge") };
   const claim = claimBase;
 
   // Running budget for the annual caps (tech $1,000; two separate 25% caps).
@@ -479,7 +485,11 @@ export default function ClaimBuilder({
       if (upErr) { setErr("Could not save changes: " + upErr.message); setBusy(false); return; }
 
       // Upload the newly added files; keep the ones still in keptFiles.
-      const newImgs = [...images(), ...await vaultImages()];
+      // vaultImages() returns { images, missing }, not a list. Spreading the
+      // object threw "(intermediate value) is not iterable" on every edit save.
+      const vault = await vaultImages();
+      if (vault.missing.length) { setErr(missingMessage(vault.missing, "Your changes are saved. ")); setBusy(false); return; }
+      const newImgs = [...images(), ...vault.images];
       const files = [...keptFiles];
       let storeFail = false;
       for (const im of newImgs) {
