@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { logError } from "@/lib/errors";
 import { planFrom } from "@/lib/plan";
-import { parseMileageWorkbook } from "@/lib/mileage-sheet";
+import { parseMileageWorkbook, parseMileageCsv, sheetKind } from "@/lib/mileage-sheet";
 import { extractPdfTextItems } from "@/lib/pdf-text";
 import {
   mileageFileKind, tripsFromPdfItems, parseMileageModelJson,
@@ -22,8 +22,9 @@ export const maxDuration = 30;
 // their text first. A scanned PDF, which has no text, is sent to the document
 // model only for a Family plan, the same gate as receipt scanning.
 
-const SHEET_EMPTY = "Couldn't find any trips in that sheet. Make sure it's the state's Travel Reimbursement Request Form.";
-const SHEET_BAD = "Couldn't read that file — enter the trips by hand.";
+const SHEET_EMPTY = "Couldn't find any trips in that sheet. It needs a row of headings (date, starting location, ending location, mileage) with the trips listed under them.";
+const SHEET_BAD = "Couldn't read that file. Save it as an Excel file (.xlsx) or a .csv and try that.";
+const SHEET_OLD = "That's the older Excel format (.xls). Open it, choose Save As, pick Excel Workbook (.xlsx), and import that.";
 
 async function readPdfWithModel(buf) {
   const key = process.env.ANTHROPIC_API_KEY;
@@ -94,7 +95,11 @@ export async function POST(request) {
   if (mileageFileKind(buf) === "pdf") return handlePdf(buf, supabase, user.id);
 
   try {
-    const parsed = parseMileageWorkbook(buf);
+    const kind = sheetKind(buf);
+    if (kind === "xls") return NextResponse.json({ error: SHEET_OLD }, { status: 422 });
+    const parsed = kind === "csv" ? parseMileageCsv(buf) : parseMileageWorkbook(buf);
+    // Log the miss (never the contents) so failed imports show up in admin.
+    if (!parsed.trips.length) await logError("api/parse-mileage", `no trips found (${kind})`, { severity: "warn" });
     if (!parsed.trips.length) return NextResponse.json({ error: SHEET_EMPTY }, { status: 422 });
     return NextResponse.json(parsed);
   } catch (e) {

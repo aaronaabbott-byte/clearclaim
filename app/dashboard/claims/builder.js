@@ -121,6 +121,11 @@ export default function ClaimBuilder({
   // keep one claim open and add each trip's receipt as you go, then submit once.
   const mileageClaim = /(travel|mileage|transportation|field\s*trip)/i.test([category, items, purpose].join(" "));
 
+  // Saved from the mileage log: the log is the documentation, so there's no
+  // receipt to require, and its files come from the Mileage files card instead
+  // of a receipt packet.
+  const mileageLog = editing && Array.isArray(existing?.mileage_trips) && existing.mileage_trips.length > 0;
+
   const techCat = isTechCategory(category) && features.techCap;
   const base_price = techCat && Number(basePrice) > 0 ? Number(basePrice) : null;
   const line_items = cleanOrders(lineOrders);
@@ -131,7 +136,7 @@ export default function ClaimBuilder({
   const vaultKinds = vaultPicks.map(id => documents.find(x => x.id === id)).filter(d => d?.path).map(d => d.label || d.kind);
   const countKind = (kind) => [...keptKinds, ...vaultKinds].filter(k => k === kind).length;
   const claimBase = { vendor, pathway, amount, base_price, date, category, items, purpose, reasoning, line_items,
-    receipt_count: receipts.length + countKind("Receipt"), payment_count: payments.length + countKind("Bank charge") };
+    receipt_count: receipts.length + countKind("Receipt"), payment_count: payments.length + countKind("Bank charge"), mileage_log: mileageLog };
   const claim = claimBase;
 
   // Running budget for the annual caps (tech $1,000; two separate 25% caps).
@@ -500,6 +505,11 @@ export default function ClaimBuilder({
       await supabase.from("claims").update({ files }).eq("id", existing.id);
       const li = await ensureLineItems();
       const itemsSaved = await saveLineItems(existing.id, li);
+
+      if (mileageLog) {
+        setMsg("Saved your changes." + (storeFail ? " (Some files couldn't be stored. Try adding them again.)" : ""));
+        router.refresh(); setBusy(false); return;
+      }
 
       // Rebuild the packet from kept + new files.
       const { images: allImages, missing } = await gatherImages();
@@ -954,9 +964,9 @@ export default function ClaimBuilder({
         </p>}
       <div style={{ display: "flex", gap: 10, marginTop: 16, flexWrap: "wrap" }}>
         <button className="primary" disabled={busy} onClick={saveAndBuild}>
-          {busy ? "Working…" : blocking ? "Save draft & download" : (editing ? "Save changes & download packet" : "Save claim & download packet")}
+          {busy ? "Working…" : mileageLog ? "Save changes" : blocking ? "Save draft & download" : (editing ? "Save changes & download packet" : "Save claim & download packet")}
         </button>
-        <button type="button" disabled={busy} onClick={downloadPacket}>Download packet only</button>
+        {!mileageLog && <button type="button" disabled={busy} onClick={downloadPacket}>Download packet only</button>}
         {editing && <button type="button" disabled={busy} onClick={deleteClaim} style={{ color: "var(--red)", borderColor: "#e3b7b3" }}>Delete claim</button>}
         <button type="button" onClick={() => router.push("/dashboard")} style={{ marginLeft: "auto" }}>Cancel</button>
       </div>
