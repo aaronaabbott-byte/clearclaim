@@ -4,7 +4,8 @@ import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { MILEAGE_RATE, mileageTotals, buildMileageSvg, splitRoundTrips, wholeMiles, addMissingReturns, routesMissingMiles, routeKey } from "@/lib/mileage";
 import { buildMileageCoverJpeg } from "@/lib/mileage-pdf";
-import { SLOTS, downloadMileageFiles } from "@/lib/mileage-files";
+import { SLOTS, downloadMileageFiles, claimHasRouteMap } from "@/lib/mileage-files";
+import ClassWalletMileageSteps from "@/app/dashboard/claims/classwallet-mileage-steps";
 import { categoryCap, efaBudgetYear, priorCapSpend } from "@/lib/rules";
 
 const money = (n) => `$${(Number(n) || 0).toFixed(2)}`;
@@ -298,7 +299,7 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
       a.download = `${fileBase()}-1-summary.jpg`;
       document.body.appendChild(a); a.click(); a.remove();
       logEvent("jpeg");
-      setMsg("Downloaded the summary page as a JPEG. Upload it as the receipt in place of the summary PDF.");
+      setMsg("Downloaded the summary page as a JPEG. Attach it as a supporting document. For the Receipt/Invoice slot, use the map image.");
     } catch (e) { setErr(e?.message || "Couldn't build the image. Try again."); }
   }
 
@@ -584,14 +585,15 @@ export default function MileageBuilder({ kids = [], claims = [], userId = null }
             {busy ? "Building…" : "Download upload-ready files"}
           </button>
         )}
-        <button type="button" disabled={busy} onClick={downloadSummaryJpeg} title="Use this if ClassWallet won't take the summary PDF">Summary as JPEG</button>
+        <button type="button" disabled={busy} onClick={downloadSummaryJpeg} title="JPEG copy of the summary page">Summary as JPEG</button>
         <button type="button" disabled={busy} onClick={downloadJpeg}>Sheet as JPEG</button>
         <button type="button" onClick={clearAll} style={{ marginLeft: "auto", color: "var(--muted)" }}>Clear</button>
       </div>
+      <ClassWalletMileageSteps totalMiles={totalMiles} total={total} hasMap={claimHasRouteMap(cleanTrips)} />
       <p className="finenote" style={{ marginTop: 10 }}>
-        You'll get one .zip with a one-page <b>summary</b> (student, miles, rate, total), the <b>mileage sheet</b>, and a <b>supporting-docs PDF</b> (maps,
-        attendance, and receipts, labeled by trip). In ClassWallet, upload the <b>summary as the receipt</b> so its AI reads the right total,
-        then add the mileage sheet and supporting docs as extra documents. All are built in a format the uploader accepts.
+        You'll get one .zip with the <b>map image</b> (when a route map is attached), a one-page <b>summary</b>, the <b>mileage sheet</b>,
+        a <b>supporting-docs PDF</b> (maps, attendance, and receipts, labeled by trip), and an <b>alt-receipt</b> file.
+        Follow the ClassWallet steps above. If no map is attached, take a map screenshot for the Receipt/Invoice slot.
       </p>
     </div>
   );
